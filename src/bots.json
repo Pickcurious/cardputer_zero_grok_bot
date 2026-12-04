@@ -1,0 +1,10 @@
+{
+  "reply_url": "",
+  "bots": [
+    {
+      "id": "chief-of-staff",
+      "name": "Chief of staff",
+      "webhook": ""
+    }
+  ]
+}

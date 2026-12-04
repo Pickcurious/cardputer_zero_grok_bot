@@ -1,0 +1,1962 @@
+#!/usr/bin/env python3
+"""CardputerZero: pick a Grok bot and chat with it."""
+
+import ipaddress
+import json
+import os
+import queue
+import socket
+import subprocess
+import struct
+import sys
+import threading
+import urllib.error
+import urllib.request
+import uuid
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import font
+
+SCREEN_W = 320
+SCREEN_H = 170
+
+BG = (16, 18, 24)
+HEADER = (22, 32, 48)
+FOOTER = (12, 14, 20)
+LINE = (44, 54, 72)
+INK = (242, 244, 248)
+MUTED = (168, 176, 190)
+SELECT = (36, 58, 92)
+AMBER = (224, 160, 32)
+CARD = (244, 241, 234)
+ICON_BG = (22, 48, 82)
+BAR = (120, 146, 168)
+ME = (176, 214, 255)
+BOT_INK = (244, 236, 220)
+ERR = (255, 150, 128)
+INPUT_BG = (28, 34, 46)
+
+HEADER_H = 28
+FOOTER_H = 24
+ROW_H = 30
+INPUT_H = 22
+
+KEY_ESC = 1
+KEY_BACKSPACE = 14
+KEY_ENTER = 28
+KEY_F = 33
+KEY_LEFTSHIFT = 42
+KEY_Z = 44
+KEY_X = 45
+KEY_C = 46
+KEY_RIGHTSHIFT = 54
+KEY_SPACE = 57
+KEY_KPENTER = 96
+KEY_UP = 103
+KEY_PAGEUP = 104
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
+KEY_PAGEDOWN = 109
+KEY_DELETE = 111
+
+SHIFT_KEYS = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}
+DELETE_KEYS = {KEY_BACKSPACE, KEY_DELETE}
+SCROLL_OLDER = {KEY_UP, KEY_LEFT, KEY_PAGEUP}
+SCROLL_NEWER = {KEY_DOWN, KEY_RIGHT, KEY_PAGEDOWN}
+
+# Symbol-layer codes the tca8418 driver emits after Sym. These are not US
+# punctuation: code 26 is "!" here, and "[" on a USB keyboard.
+SYM = {
+    26: "!", 27: "@", 39: "#", 40: "$", 41: "%", 43: "^",
+    51: "&", 52: "*", 53: "(", 94: ")",
+    55: "~", 69: "`",
+    70: "_", 71: "-", 72: "+", 73: "=",
+    74: "[", 75: "]", 76: "{", 77: "}",
+    79: ";", 80: ":", 81: "'", 82: '"',
+    83: "<", 85: ">", 86: "\\", 89: "|",
+    90: ",", 91: ".", 92: "/", 93: "?",
+}
+LETTERS = {
+    16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i", 24: "o", 25: "p",
+    30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k", 38: "l",
+    44: "z", 45: "x", 46: "c", 47: "v", 48: "b", 49: "n", 50: "m",
+}
+DIGITS = {2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0"}
+DIGIT_SHIFT = {2: "!", 3: "@", 4: "#", 5: "$", 6: "%", 7: "^", 8: "&", 9: "*", 10: "(", 11: ")"}
+
+REPLY_HOST = "0.0.0.0"
+REPLY_PORT = 47615
+TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+NO_WEBHOOK = "no webhook: set it in ~/.config/grok-bots/bots.json"
+NO_REPLY_HOST = "No reply host. Connect Tailscale, or set reply_url in ~/.config/grok-bots/bots.json"
+WAITING = "Waiting for reply..."
+MAX_BODY = 16 * 1024
+MAX_INPUT = 400
+MAX_TEXT = 4000
+MAX_MEMORY = 200
+MAX_DISK = 50
+CHAT_HINT = "OK send   Fn+F/X scroll   ESC back"
+
+PREV_KEYS = {KEY_UP, KEY_F, KEY_LEFT, KEY_Z}
+NEXT_KEYS = {KEY_DOWN, KEY_X, KEY_RIGHT, KEY_C}
+CONFIRM_KEYS = {KEY_ENTER, KEY_KPENTER}
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG = os.path.join(HERE, "bots.json")
+
+
+class Surface:
+    def __init__(self, width, height):
+        self.w = width
+        self.h = height
+        self.buf = bytearray(width * height * 3)
+
+    def fill(self, x, y, w, h, color):
+        if w <= 0 or h <= 0:
+            return
+        x0 = max(0, x)
+        y0 = max(0, y)
+        x1 = min(self.w, x + w)
+        y1 = min(self.h, y + h)
+        if x0 >= x1 or y0 >= y1:
+            return
+        row = bytes(color) * (x1 - x0)
+        stride = self.w * 3
+        for py in range(y0, y1):
+            start = py * stride + x0 * 3
+            self.buf[start:start + len(row)] = row
+
+    def png(self):
+        return encode_png(self.w, self.h, self.buf)
+
+
+def text_width(text, face):
+    glyphs = face["glyphs"]
+    fallback = glyphs[ord("?")]
+    width = 0
+    for ch in text:
+        width += glyphs.get(ord(ch), fallback)[0]
+    return width
+
+
+def fit_text(text, face, max_width):
+    if text_width(text, face) <= max_width:
+        return text
+    ellipsis = "..."
+    trimmed = text
+    while trimmed and text_width(trimmed + ellipsis, face) > max_width:
+        trimmed = trimmed[:-1]
+    return (trimmed + ellipsis) if trimmed else ellipsis
+
+
+def draw_text(surf, x, y, text, color, face):
+    glyphs = face["glyphs"]
+    fallback = glyphs[ord("?")]
+    height = face["height"]
+    for ch in text:
+        advance, xoff, width, raw = glyphs.get(ord(ch), fallback)
+        if width:
+            for row in range(height):
+                py = y + row
+                if py < 0 or py >= surf.h:
+                    continue
+                row_off = row * width
+                for col in range(width):
+                    cover = raw[row_off + col]
+                    if not cover:
+                        continue
+                    px = x + xoff + col
+                    if px < 0 or px >= surf.w:
+                        continue
+                    i = (py * surf.w + px) * 3
+                    if cover >= 250:
+                        surf.buf[i:i + 3] = bytes(color)
+                    else:
+                        inv = 255 - cover
+                        surf.buf[i] = (color[0] * cover + surf.buf[i] * inv) // 255
+                        surf.buf[i + 1] = (color[1] * cover + surf.buf[i + 1] * inv) // 255
+                        surf.buf[i + 2] = (color[2] * cover + surf.buf[i + 2] * inv) // 255
+        x += advance
+    return x
+
+
+def _chunks(word, face, max_width):
+    if text_width(word, face) <= max_width:
+        return [word]
+    parts = []
+    buf = ""
+    for ch in word:
+        trial = buf + ch
+        if buf and text_width(trial, face) > max_width:
+            parts.append(buf)
+            buf = ch
+        else:
+            buf = trial
+    if buf:
+        parts.append(buf)
+    return parts or [""]
+
+
+def wrap_text(text, face, max_width):
+    lines = []
+    for paragraph in str(text).split("\n"):
+        words = paragraph.split()
+        if not words:
+            lines.append("")
+            continue
+        current = ""
+        for word in words:
+            for piece in _chunks(word, face, max_width):
+                trial = (current + " " + piece) if current else piece
+                if current and text_width(trial, face) > max_width:
+                    lines.append(current)
+                    current = piece
+                else:
+                    current = trial
+        if current:
+            lines.append(current)
+    return lines
+
+
+def prefixed_lines(prefix, text, face, width):
+    body_w = max(8, width - text_width(prefix, face))
+    parts = wrap_text(text, face, body_w) or [""]
+    pad = " " * len(prefix)
+    lines = [prefix + parts[0]]
+    lines.extend(pad + part for part in parts[1:])
+    return lines
+
+
+def draw_footer(surf, label):
+    top = SCREEN_H - FOOTER_H
+    surf.fill(0, top, SCREEN_W, FOOTER_H, FOOTER)
+    surf.fill(0, top, SCREEN_W, 1, LINE)
+    face = font.SMALL
+    label = fit_text(label, face, SCREEN_W - 16)
+    x = (SCREEN_W - text_width(label, face)) // 2
+    y = top + (FOOTER_H - face["height"]) // 2
+    draw_text(surf, x, y, label, MUTED, face)
+
+
+def draw_header(surf, title, side):
+    surf.fill(0, 0, SCREEN_W, HEADER_H, HEADER)
+    surf.fill(0, HEADER_H - 1, SCREEN_W, 1, LINE)
+    face = font.UI
+    y = (HEADER_H - face["height"]) // 2
+    side_w = text_width(side, face) if side else 0
+    title_max = SCREEN_W - 20 - (side_w + 12 if side else 0)
+    draw_text(surf, 10, y, fit_text(title, face, title_max), INK, face)
+    if side:
+        draw_text(surf, SCREEN_W - 10 - side_w, y, side, AMBER, face)
+
+
+def visible_rows():
+    return (SCREEN_H - HEADER_H - FOOTER_H) // ROW_H
+
+
+def draw_list(surf, state):
+    surf.fill(0, 0, SCREEN_W, SCREEN_H, BG)
+    bots = state["bots"]
+    count = len(bots)
+    side = "{}/{}".format(state["index"] + 1, count) if count else "0"
+    draw_header(surf, "Grok Bots", side)
+    body_top = HEADER_H
+    if state["message"]:
+        y = body_top + 8
+        for line in wrap_text(state["message"], font.UI, SCREEN_W - 20):
+            draw_text(surf, 10, y, line, INK, font.UI)
+            y += font.UI["height"] + 2
+    elif not bots:
+        draw_text(surf, 10, body_top + 10, "No bots in config", INK, font.UI)
+    else:
+        rows = visible_rows()
+        index = state["index"]
+        scroll = state["scroll"]
+        if index < scroll:
+            scroll = index
+        if index >= scroll + rows:
+            scroll = index - rows + 1
+        state["scroll"] = scroll
+        for row in range(rows):
+            bot_index = scroll + row
+            if bot_index >= count:
+                break
+            y = body_top + row * ROW_H
+            selected = bot_index == index
+            if selected:
+                surf.fill(0, y, SCREEN_W, ROW_H, SELECT)
+                surf.fill(0, y, 4, ROW_H, AMBER)
+            name = fit_text(bots[bot_index]["name"], font.UI, SCREEN_W - 24)
+            text_y = y + (ROW_H - font.UI["height"]) // 2
+            draw_text(surf, 14, text_y, name, INK if selected else MUTED, font.UI)
+    draw_footer(surf, "F/X select    OK open    ESC back")
+
+
+def config_home():
+    return os.path.join(os.path.expanduser("~"), ".config", "grok-bots")
+
+
+def safe_id(bot):
+    raw = bot.get("id")
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+    else:
+        text = str(bot.get("name", "bot")).strip().lower()
+    cleaned = []
+    for ch in text:
+        cleaned.append(ch if ch.isalnum() or ch in "-_." else "-")
+    out = "".join(cleaned).strip(".-")
+    return out or "bot"
+
+
+def missing_key_text(bot_id):
+    return "no key: put it in ~/.config/grok-bots/keys/" + bot_id
+
+
+def key_char(code, shift):
+    if code in SYM:
+        return SYM[code]
+    if code in LETTERS:
+        ch = LETTERS[code]
+        return ch.upper() if shift else ch
+    if code in DIGITS:
+        return DIGIT_SHIFT[code] if shift else DIGITS[code]
+    if code == KEY_SPACE:
+        return " "
+    return None
+
+
+def visible_chat_rows():
+    top = HEADER_H + 2
+    body = SCREEN_H - FOOTER_H - INPUT_H - top
+    pitch = font.SMALL["height"] + 1
+    return max(1, body // pitch)
+
+
+def transcript_lines(chat):
+    face = font.SMALL
+    width = SCREEN_W - 16
+    lines = []
+    for msg in chat["messages"]:
+        if msg["role"] == "me":
+            color, prefix = ME, "me  "
+        elif msg["role"] == "error":
+            color, prefix = ERR, ""
+        else:
+            color, prefix = BOT_INK, "bot "
+        for line in prefixed_lines(prefix, msg["text"], face, width):
+            lines.append((color, line))
+    if chat["pending"]:
+        lines.append((AMBER, WAITING))
+    return lines
+
+
+def draw_input(surf, text):
+    y = SCREEN_H - FOOTER_H - INPUT_H
+    surf.fill(0, y, SCREEN_W, INPUT_H, INPUT_BG)
+    surf.fill(0, y, SCREEN_W, 1, LINE)
+    face = font.SMALL
+    prompt = "> "
+    cursor_w = 6
+    max_w = SCREEN_W - 16 - text_width(prompt, face) - cursor_w
+    shown = text
+    while shown and text_width(shown, face) > max_w:
+        shown = shown[1:]
+    ty = y + (INPUT_H - face["height"]) // 2
+    end = draw_text(surf, 8, ty, prompt, AMBER, face)
+    end = draw_text(surf, end, ty, shown, INK, face)
+    surf.fill(end + 1, ty + 1, 2, face["height"] - 2, AMBER)
+
+
+def chat_notice(state, bot):
+    if not str(bot.get("webhook") or "").strip():
+        return NO_WEBHOOK
+    if not state.get("reply_url"):
+        return NO_REPLY_HOST
+    if not has_key(state, bot):
+        return missing_key_text(safe_id(bot))
+    return None
+
+
+def draw_notice(surf, text):
+    y = HEADER_H + 10
+    for line in wrap_text(text, font.SMALL, SCREEN_W - 16):
+        draw_text(surf, 8, y, line, INK, font.SMALL)
+        y += font.SMALL["height"] + 3
+
+
+def draw_chat(surf, state):
+    surf.fill(0, 0, SCREEN_W, SCREEN_H, BG)
+    bot = state["bots"][state["index"]]
+    draw_header(surf, bot["name"], "")
+    notice = chat_notice(state, bot)
+    if notice:
+        draw_notice(surf, notice)
+        draw_footer(surf, "ESC back")
+        return
+    chat = ensure_chat(state, bot)
+    lines = transcript_lines(chat)
+    top = HEADER_H + 2
+    pitch = font.SMALL["height"] + 1
+    room = visible_chat_rows()
+    max_scroll = max(0, len(lines) - room)
+    if chat["scroll"] > max_scroll:
+        chat["scroll"] = max_scroll
+    start = max(0, len(lines) - room - chat["scroll"])
+    y = top
+    for color, text in lines[start:start + room]:
+        draw_text(surf, 8, y, text, color, font.SMALL)
+        y += pitch
+    draw_input(surf, chat["input"])
+    draw_footer(surf, state.get("server_error") or CHAT_HINT)
+
+
+def render(state):
+    surf = Surface(SCREEN_W, SCREEN_H)
+    if state["screen"] == "chat" and state["bots"]:
+        draw_chat(surf, state)
+    else:
+        draw_list(surf, state)
+    return surf
+
+
+def nudge_scroll(chat, delta):
+    count = len(transcript_lines(chat))
+    room = visible_chat_rows()
+    max_scroll = max(0, count - room)
+    nxt = min(max_scroll, max(0, chat["scroll"] + delta))
+    if nxt == chat["scroll"]:
+        return False
+    chat["scroll"] = nxt
+    return True
+
+
+def on_chat_key(state, code, shift, repeat):
+    bot = state["bots"][state["index"]]
+    if chat_notice(state, bot):
+        return False
+    chat = ensure_chat(state, bot)
+    if code in SCROLL_OLDER:
+        step = visible_chat_rows() if code == KEY_PAGEUP else 1
+        return nudge_scroll(chat, step)
+    if code in SCROLL_NEWER:
+        step = visible_chat_rows() if code == KEY_PAGEDOWN else 1
+        return nudge_scroll(chat, -step)
+    if code in CONFIRM_KEYS:
+        if repeat:
+            return False
+        return send_chat(state, bot, sync=bool(state.get("sync_send")))
+    if code in DELETE_KEYS:
+        if not chat["input"]:
+            return False
+        chat["input"] = chat["input"][:-1]
+        return True
+    ch = key_char(code, shift)
+    if not ch or len(chat["input"]) >= MAX_INPUT:
+        return False
+    chat["input"] += ch
+    return True
+
+
+def on_key(state, code, shift=False, repeat=False):
+    if code == KEY_ESC:
+        if state["screen"] == "chat":
+            state["screen"] = "list"
+        else:
+            state["quit"] = True
+        return True
+    if state["message"] or not state["bots"]:
+        return False
+    if state["screen"] == "chat":
+        return on_chat_key(state, code, shift, repeat)
+    count = len(state["bots"])
+    if code in PREV_KEYS:
+        state["index"] = (state["index"] - 1) % count
+        return True
+    if code in NEXT_KEYS:
+        state["index"] = (state["index"] + 1) % count
+        return True
+    if code in CONFIRM_KEYS:
+        state["screen"] = "chat"
+        ensure_chat(state, state["bots"][state["index"]])
+        return True
+    return False
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict) or not isinstance(data.get("bots"), list):
+        raise ValueError("config must be an object with a bots list")
+    reply = data.get("reply_url")
+    if reply is not None and not isinstance(reply, str):
+        raise ValueError("reply_url must be a string")
+    bots = []
+    for item in data["bots"]:
+        if not isinstance(item, dict):
+            raise ValueError("each bot must be an object")
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("each bot needs a name")
+        webhook = item.get("webhook", "")
+        if not isinstance(webhook, str):
+            raise ValueError("webhook must be a string")
+        bot = dict(item)
+        bot["name"] = name.strip()
+        bot["webhook"] = webhook
+        bots.append(bot)
+    return bots, reply
+
+
+def load_bots(path):
+    bots, _reply = load_config(path)
+    return bots
+
+
+def resolve_config():
+    override = os.environ.get("GROK_BOTS_CONFIG")
+    if override:
+        return override
+    home = os.path.join(config_home(), "bots.json")
+    if os.path.isfile(home):
+        return home
+    return DEFAULT_CONFIG
+
+
+def format_reply_url(host):
+    host = str(host or "").strip()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or any(ch in host for ch in " /#?@:"):
+        return None
+    return "http://{}:{}/reply".format(host, REPLY_PORT)
+
+
+def dns_from_tailscale_status(raw):
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    self_info = data.get("Self")
+    if not isinstance(self_info, dict):
+        return None
+    name = self_info.get("DNSName")
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if name.endswith("."):
+        name = name[:-1]
+    if not name or any(ch.isspace() for ch in name):
+        return None
+    return name
+
+
+def read_tailscale_status():
+    return subprocess.check_output(
+        ["tailscale", "status", "--json"],
+        text=True,
+        timeout=5,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def detect_reply_host(run=None):
+    if run is None:
+        run = read_tailscale_status
+    try:
+        raw = run()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return dns_from_tailscale_status(raw)
+
+
+def resolve_reply_url(file_reply=None, detected_host=None):
+    override = file_reply.strip() if isinstance(file_reply, str) else ""
+    if override:
+        if "://" in override:
+            if override.startswith(("http://", "https://")):
+                return override
+            return None
+        return format_reply_url(override)
+    if detected_host:
+        return format_reply_url(detected_host)
+    return None
+
+
+def new_state(bots, message=None):
+    home = config_home()
+    keys = os.environ.get("GROK_BOTS_KEYS") or os.path.join(home, "keys")
+    history = os.environ.get("GROK_BOTS_HISTORY") or os.path.join(home, "history")
+    return {
+        "bots": bots,
+        "index": 0,
+        "scroll": 0,
+        "screen": "list",
+        "quit": False,
+        "message": message,
+        "chats": {},
+        "inbox": queue.Queue(),
+        "keys_dir": keys,
+        "history_dir": history,
+        "reply_url": None,
+        "assume_key": False,
+        "sync_send": False,
+        "server_error": None,
+    }
+
+
+def read_key(bot_id, keys_dir):
+    if not keys_dir or not bot_id:
+        return None
+    path = os.path.join(keys_dir, bot_id)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            line = fh.readline().strip()
+    except (OSError, UnicodeError):
+        return None
+    return line or None
+
+
+def has_key(state, bot):
+    if state.get("assume_key"):
+        return True
+    return read_key(safe_id(bot), state.get("keys_dir")) is not None
+
+
+def ensure_chat(state, bot):
+    bot_id = safe_id(bot)
+    chat = state["chats"].get(bot_id)
+    if chat is None:
+        chat = {
+            "conversation_id": str(uuid.uuid4()),
+            "messages": load_history(state, bot_id),
+            "pending": [],
+            "input": "",
+            "scroll": 0,
+        }
+        state["chats"][bot_id] = chat
+    return chat
+
+
+def trim_messages(chat):
+    if len(chat["messages"]) > MAX_MEMORY:
+        chat["messages"] = chat["messages"][-MAX_MEMORY:]
+    live = {msg.get("id") for msg in chat["messages"] if msg.get("id")}
+    chat["pending"] = [mid for mid in chat["pending"] if mid in live]
+
+
+def load_history(state, bot_id):
+    directory = state.get("history_dir")
+    if not directory:
+        return []
+    path = os.path.join(directory, bot_id + ".json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out = []
+    for item in data[-MAX_DISK:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        text = item.get("text")
+        if role not in ("me", "bot", "error") or not isinstance(text, str) or not text:
+            continue
+        msg = {"role": role, "text": text[:MAX_TEXT]}
+        if isinstance(item.get("id"), str):
+            msg["id"] = item["id"]
+        if isinstance(item.get("in_reply_to"), str):
+            msg["in_reply_to"] = item["in_reply_to"]
+        out.append(msg)
+    return out
+
+
+def save_history(state, bot_id, messages):
+    directory = state.get("history_dir")
+    if not directory:
+        return
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, bot_id + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(messages[-MAX_DISK:], fh)
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def post_json(url, payload, key, timeout=20):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read(1024)
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+def finish_send(state, bot_id, message_id, webhook, key, payload):
+    try:
+        status = post_json(webhook, payload, key)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        state["inbox"].put(("error", bot_id, message_id, "send failed: no network"))
+        return
+    if status < 200 or status >= 300:
+        state["inbox"].put(("error", bot_id, message_id, "send failed: HTTP {}".format(status)))
+
+
+def send_chat(state, bot, sync=False):
+    chat = ensure_chat(state, bot)
+    text = chat["input"].strip()
+    if not text:
+        return False
+    bot_id = safe_id(bot)
+    key = read_key(bot_id, state.get("keys_dir"))
+    if not key:
+        return False
+    webhook = (bot.get("webhook") or "").strip()
+    if not webhook:
+        chat["messages"].append({"role": "error", "text": NO_WEBHOOK})
+        trim_messages(chat)
+        chat["scroll"] = 0
+        save_history(state, bot_id, chat["messages"])
+        return True
+    if not state.get("reply_url"):
+        chat["messages"].append({"role": "error", "text": NO_REPLY_HOST})
+        trim_messages(chat)
+        chat["scroll"] = 0
+        save_history(state, bot_id, chat["messages"])
+        return True
+    message_id = str(uuid.uuid4())
+    chat["messages"].append({"role": "me", "text": text, "id": message_id})
+    chat["pending"].append(message_id)
+    trim_messages(chat)
+    chat["input"] = ""
+    chat["scroll"] = 0
+    save_history(state, bot_id, chat["messages"])
+    payload = {
+        "conversation_id": chat["conversation_id"],
+        "message_id": message_id,
+        "text": text,
+        "reply_url": state["reply_url"],
+    }
+    args = (state, bot_id, message_id, webhook, key, payload)
+    if sync:
+        finish_send(*args)
+        drain_inbox(state)
+    else:
+        threading.Thread(target=finish_send, args=args, daemon=True).start()
+    return True
+
+
+def apply_reply(state, conversation_id, in_reply_to, text):
+    if not isinstance(text, str):
+        return
+    text = text.replace("\r\n", "\n").strip()
+    if not text:
+        return
+    for bot in state["bots"]:
+        bot_id = safe_id(bot)
+        chat = state["chats"].get(bot_id)
+        if not chat or chat["conversation_id"] != conversation_id:
+            continue
+        chat["messages"].append({
+            "role": "bot",
+            "text": text[:MAX_TEXT],
+            "in_reply_to": in_reply_to or "",
+        })
+        if in_reply_to:
+            chat["pending"] = [mid for mid in chat["pending"] if mid != in_reply_to]
+        trim_messages(chat)
+        chat["scroll"] = 0
+        save_history(state, bot_id, chat["messages"])
+        return
+
+
+def apply_error(state, bot_id, message_id, text):
+    chat = state["chats"].get(bot_id)
+    if not chat:
+        return
+    chat["messages"].append({"role": "error", "text": text})
+    chat["pending"] = [mid for mid in chat["pending"] if mid != message_id]
+    trim_messages(chat)
+    chat["scroll"] = 0
+    save_history(state, bot_id, chat["messages"])
+
+
+def drain_inbox(state):
+    changed = False
+    while True:
+        try:
+            item = state["inbox"].get_nowait()
+        except queue.Empty:
+            break
+        changed = True
+        if item[0] == "reply":
+            apply_reply(state, item[1], item[2], item[3])
+        elif item[0] == "error":
+            apply_error(state, item[1], item[2], item[3])
+    return changed
+
+
+def reply_source_allowed(addr):
+    if not isinstance(addr, str) or not addr:
+        return False
+    text = addr.split("%", 1)[0]
+    if text.startswith("::ffff:"):
+        text = text[7:]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if ip.version == 4 and ip in TAILSCALE_V4:
+        return True
+    if ip.version == 6 and ip in TAILSCALE_V6:
+        return True
+    return False
+
+
+class ReplyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def handle_error(self, request, client_address):
+        return
+
+    def __getattr__(self, name):
+        if name.startswith("do_"):
+            return self._route
+        raise AttributeError(name)
+
+    def do_POST(self):
+        self._route()
+
+    def _route(self):
+        source = self.client_address[0] if self.client_address else ""
+        if not reply_source_allowed(source):
+            self._send(403, b"forbidden")
+            return
+        path = self.path.split("?", 1)[0]
+        if path != "/reply":
+            self._send(404, b"not found")
+            return
+        if self.command != "POST":
+            self._send(405, b"method")
+            return
+        self._read_reply()
+
+    def _read_reply(self):
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            raw = self.rfile.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                self._send(413, b"too big")
+                return
+        else:
+            try:
+                length = int(length_header)
+            except ValueError:
+                self._send(400, b"bad length")
+                return
+            if length < 0 or length > MAX_BODY:
+                self._send(413, b"too big")
+                return
+            raw = self.rfile.read(length) if length else b""
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            self._send(400, b"bad json")
+            return
+        if not isinstance(data, dict):
+            self._send(400, b"bad json")
+            return
+        text = data.get("text")
+        conv = data.get("conversation_id")
+        reply_to = data.get("in_reply_to", "")
+        if not isinstance(text, str) or not isinstance(conv, str):
+            self._send(400, b"bad json")
+            return
+        if not isinstance(reply_to, str):
+            reply_to = ""
+        self.server.state["inbox"].put(("reply", conv, reply_to, text))
+        self._send(200, b"")
+
+    def _send(self, code, body):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        if code == 405:
+            self.send_header("Allow", "POST")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class ReplyServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, state):
+        self.state = state
+        super().__init__(addr, ReplyHandler)
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+
+class ReplyListener:
+    # bots.json, the reply URL, and the desktop Exec do not choose this.
+    # The wildcard is passed to bind() so it cannot follow a localhost default.
+    def __init__(self, servers):
+        self.servers = servers
+        self.server_address = servers[0].server_address
+        self.socket = servers[0].socket
+
+
+def _serve(server, ready):
+    ready.set()
+    server.serve_forever(poll_interval=0.2)
+
+
+def _bind_one(state, family, addr):
+    class Bound(ReplyServer):
+        address_family = family
+
+    server = Bound(addr, state)
+    got = server.socket.getsockname()[0]
+    if family == socket.AF_INET and addr[0] == "0.0.0.0" and got != "0.0.0.0":
+        server.server_close()
+        raise OSError("reply socket bound to {} instead of 0.0.0.0".format(got))
+    ready = threading.Event()
+    thread = threading.Thread(target=_serve, args=(server, ready), name="grok-reply", daemon=True)
+    thread.start()
+    ready.wait(timeout=2)
+    server.thread = thread
+    return server
+
+
+def start_reply_server(state, host=None, port=REPLY_PORT):
+    if not host:
+        host = REPLY_HOST
+    v4 = _bind_one(state, socket.AF_INET, (host, port))
+    servers = [v4]
+    if host == REPLY_HOST:
+        try:
+            servers.append(_bind_one(state, socket.AF_INET6, ("::", v4.server_address[1])))
+        except OSError:
+            pass
+    return ReplyListener(servers)
+
+
+def stop_server(server):
+    if server is None:
+        return
+    servers = getattr(server, "servers", None) or [server]
+    for item in servers:
+        thread = getattr(item, "thread", None)
+        if thread is not None and thread.is_alive():
+            item.shutdown()
+            thread.join(timeout=2)
+        item.server_close()
+
+
+def encode_png(width, height, rgb):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw.append(0)
+        raw.extend(rgb[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+
+
+def write_png(path, surf):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(surf.png())
+
+
+def draw_icon(size=256):
+    surf = Surface(size, size)
+    surf.fill(0, 0, size, size, ICON_BG)
+    margin = size // 5
+    surf.fill(margin, margin, size - 2 * margin, size - 2 * margin, CARD)
+    pad = margin + size // 10
+    bar_w = size - 2 * pad
+    bar_h = max(8, size // 12)
+    gap = size // 10
+    y = margin + size // 8
+    for color in (AMBER, BAR, BAR):
+        surf.fill(pad, y, bar_w, bar_h, color)
+        y += bar_h + gap
+    return surf
+
+
+def pack_pixel(r, g, b, channels, bpp):
+    value = 0
+    for component, (offset, length) in zip((r, g, b), channels):
+        if length <= 0:
+            continue
+        value |= (component >> (8 - length)) << offset
+    return value.to_bytes(bpp // 8, "little")
+
+
+def blit_rgb(target, rgb, info):
+    width = min(SCREEN_W, info["xres"])
+    height = min(SCREEN_H, info["yres"])
+    x0 = info["xoffset"] + max(0, (info["xres"] - SCREEN_W) // 2)
+    y0 = info["yoffset"] + max(0, (info["yres"] - SCREEN_H) // 2)
+    channels = info["channels"]
+    bpp = info["bpp"]
+    pixel_bytes = bpp // 8
+    line = info["line_length"]
+    limit = info["smem_len"]
+    row = bytearray(width * pixel_bytes)
+    for y in range(height):
+        src = y * SCREEN_W * 3
+        pos = 0
+        for x in range(width):
+            i = src + x * 3
+            packed = pack_pixel(rgb[i], rgb[i + 1], rgb[i + 2], channels, bpp)
+            row[pos:pos + pixel_bytes] = packed
+            pos += pixel_bytes
+        dest = (y0 + y) * line + x0 * pixel_bytes
+        if dest < 0 or dest + pos > limit:
+            raise OSError("framebuffer stride does not fit the screen")
+        target.seek(dest)
+        target.write(row)
+
+
+def _ioctl_const(direction, number, size):
+    return (direction << 30) | (size << 16) | (ord("E") << 8) | number
+
+
+EVIOCGNAME = _ioctl_const(2, 0x06, 256)
+EVIOCGBIT_KEY = _ioctl_const(2, 0x21, 96)
+FBIOGET_VSCREENINFO = 0x4600
+FBIOGET_FSCREENINFO = 0x4602
+
+
+def read_fb_info(fd):
+    import fcntl
+
+    var = bytearray(160)
+    fcntl.ioctl(fd, FBIOGET_VSCREENINFO, var)
+    xres, yres, _xvirt, yvirt, xoffset, yoffset, bpp, _gray = struct.unpack_from("<8I", var)
+    red = struct.unpack_from("<3I", var, 32)
+    green = struct.unpack_from("<3I", var, 44)
+    blue = struct.unpack_from("<3I", var, 56)
+    fix = bytearray(80)
+    fcntl.ioctl(fd, FBIOGET_FSCREENINFO, fix)
+    if struct.calcsize("L") == 8:
+        smem_len = struct.unpack_from("<I", fix, 24)[0]
+        line_length = struct.unpack_from("<I", fix, 48)[0]
+    else:
+        smem_len = struct.unpack_from("<I", fix, 20)[0]
+        line_length = struct.unpack_from("<I", fix, 44)[0]
+    if bpp not in (16, 32) or line_length <= 0:
+        raise OSError("unsupported framebuffer {} bpp".format(bpp))
+    if smem_len <= 0:
+        smem_len = line_length * max(yres, yvirt)
+    return {
+        "xres": xres,
+        "yres": yres,
+        "xoffset": xoffset,
+        "yoffset": yoffset,
+        "bpp": bpp,
+        "channels": ((red[0], red[1]), (green[0], green[1]), (blue[0], blue[1])),
+        "line_length": line_length,
+        "smem_len": smem_len,
+    }
+
+
+class MemoryTarget:
+    def __init__(self, size):
+        self.buf = bytearray(size)
+        self.pos = 0
+
+    def seek(self, pos):
+        self.pos = pos
+
+    def write(self, data):
+        end = self.pos + len(data)
+        self.buf[self.pos:end] = data
+        self.pos = end
+
+
+def open_framebuffer():
+    import fcntl
+    import mmap
+
+    path = os.environ.get("APPLAUNCH_LINUX_FBDEV_DEVICE", "/dev/fb0")
+    fd = os.open(path, os.O_RDWR)
+    try:
+        info = read_fb_info(fd)
+        mm = mmap.mmap(fd, info["smem_len"], mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    except Exception:
+        os.close(fd)
+        raise
+    info["fd"] = fd
+    info["mm"] = mm
+    info["path"] = path
+    return info
+
+
+def close_framebuffer(info):
+    if not info:
+        return
+    mm = info.get("mm")
+    if mm is not None:
+        mm.close()
+    fd = info.get("fd")
+    if fd is not None:
+        os.close(fd)
+
+
+def blank_framebuffer(info):
+    mm = info.get("mm")
+    if mm is None:
+        return
+    mm.seek(0)
+    mm.write(b"\x00" * info["smem_len"])
+
+
+def _device_name(fd):
+    import fcntl
+
+    buf = bytearray(256)
+    fcntl.ioctl(fd, EVIOCGNAME, buf)
+    return buf.split(b"\x00", 1)[0].decode("utf-8", "replace")
+
+
+def _has_key(fd, code):
+    import fcntl
+
+    buf = bytearray(96)
+    fcntl.ioctl(fd, EVIOCGBIT_KEY, buf)
+    return bool(buf[code // 8] & (1 << (code % 8)))
+
+
+def _keyboard_score(fd, path):
+    try:
+        name = _device_name(fd).lower()
+    except OSError:
+        name = ""
+    if not (_has_key(fd, KEY_ESC) and _has_key(fd, KEY_ENTER)):
+        return -1, name
+    score = 1
+    if "cardputer" in name or "tca8418" in name or path.endswith("cardputer-zero-internal"):
+        score += 100
+    if _has_key(fd, KEY_F) and _has_key(fd, KEY_X):
+        score += 5
+    return score, name
+
+
+def open_keyboard():
+    forced = os.environ.get("GROK_BOTS_INPUT")
+    if forced:
+        paths = [forced]
+    else:
+        paths = []
+        preferred = "/dev/input/cardputer-zero-internal"
+        if os.path.exists(preferred):
+            paths.append(preferred)
+        try:
+            names = sorted(os.listdir("/dev/input"))
+        except OSError:
+            names = []
+        for name in names:
+            if name.startswith("event"):
+                paths.append(os.path.join("/dev/input", name))
+    best = None
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            score, _name = _keyboard_score(fd, path)
+        except OSError:
+            os.close(fd)
+            continue
+        if score < 0:
+            os.close(fd)
+            continue
+        if best is None or score > best[0]:
+            if best is not None:
+                os.close(best[1])
+            best = (score, fd, path)
+        else:
+            os.close(fd)
+    if best is None:
+        raise OSError("no keyboard with ESC and Enter")
+    return {"fd": best[1], "path": best[2]}
+
+
+def close_keyboard(kb):
+    if kb:
+        os.close(kb["fd"])
+
+
+ESC_HOLD_SEC = 0.7
+
+
+def apply_esc(state, held):
+    if held >= ESC_HOLD_SEC:
+        state["quit"] = True
+        return True
+    return on_key(state, KEY_ESC)
+
+
+def read_key_events(fd, pending):
+    try:
+        data = os.read(fd, 24 * 32)
+    except BlockingIOError:
+        return []
+    if not data:
+        return []
+    pending.extend(data)
+    events = []
+    while len(pending) >= 24:
+        sec, usec, ev_type, code, value = struct.unpack_from("<qqHHi", pending)
+        del pending[:24]
+        if ev_type == 1:
+            events.append((code, value, sec + usec / 1_000_000))
+    return events
+
+
+def present(info, surf):
+    blit_rgb(info["mm"], surf.buf, info)
+
+
+def show_message(info, text):
+    state = new_state([], text)
+    present(info, render(state))
+
+
+def run_device(state):
+    import select
+    import signal
+    import time
+
+    def stop(_signum, _frame):
+        state["quit"] = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    info = None
+    kb = None
+    server = None
+    try:
+        info = open_framebuffer()
+        try:
+            kb = open_keyboard()
+        except OSError as exc:
+            show_message(info, "Keyboard: {}.\nAdd this user to the input group, then log in again.".format(exc))
+            time.sleep(5)
+            return 1
+        try:
+            server = start_reply_server(state)
+        except OSError:
+            state["server_error"] = "port {} busy".format(REPLY_PORT)
+        present(info, render(state))
+        pending = bytearray()
+        esc_down = None
+        shifts = set()
+        while not state["quit"]:
+            try:
+                ready, _, _ = select.select([kb["fd"]], [], [], 0.25)
+            except InterruptedError:
+                continue
+            changed = drain_inbox(state)
+            if ready:
+                for code, value, when in read_key_events(kb["fd"], pending):
+                    if state["quit"]:
+                        break
+                    if code in SHIFT_KEYS:
+                        if value == 0:
+                            shifts.discard(code)
+                        else:
+                            shifts.add(code)
+                        continue
+                    if code == KEY_ESC:
+                        if value == 1:
+                            esc_down = when
+                        elif value == 0 and esc_down is not None:
+                            changed = apply_esc(state, when - esc_down) or changed
+                            esc_down = None
+                        elif value == 2 and esc_down is not None and when - esc_down >= ESC_HOLD_SEC:
+                            state["quit"] = True
+                        continue
+                    if value in (1, 2):
+                        changed = on_key(state, code, bool(shifts), value == 2) or changed
+            if changed and not state["quit"]:
+                present(info, render(state))
+        return 0
+    finally:
+        stop_server(server)
+        if info is not None:
+            try:
+                blank_framebuffer(info)
+            except OSError:
+                pass
+            close_framebuffer(info)
+        close_keyboard(kb)
+
+
+def _shot_state(name):
+    bot = {
+        "id": "assistant",
+        "name": name,
+        "webhook": "https://example.invalid/hook",
+    }
+    state = new_state([bot])
+    state["screen"] = "chat"
+    state["assume_key"] = True
+    state["history_dir"] = None
+    state["reply_url"] = "http://device.example.ts.net:{}/reply".format(REPLY_PORT)
+    return state, bot
+
+
+def dump_screenshots(directory, state):
+    os.makedirs(directory, exist_ok=True)
+    picker = render(state)
+    write_png(os.path.join(directory, "picker.png"), picker)
+    label = state["bots"][0]["name"] if state["bots"] else "Assistant"
+    chat_state, bot = _shot_state(label)
+    chat = ensure_chat(chat_state, bot)
+    chat["messages"] = [
+        {"role": "me", "text": "Hello", "id": "1"},
+        {"role": "bot", "text": "Hi. What should I do next?", "in_reply_to": "1"},
+        {"role": "me", "text": "Status, please.", "id": "2"},
+        {"role": "bot", "text": "All quiet.", "in_reply_to": "2"},
+    ]
+    chat["pending"] = []
+    chat["input"] = ""
+    write_png(os.path.join(directory, "chat.png"), render(chat_state))
+
+    waiting_state, waiting_bot = _shot_state(label)
+    waiting = ensure_chat(waiting_state, waiting_bot)
+    waiting["messages"] = [{"role": "me", "text": "Hello", "id": "1"}]
+    waiting["pending"] = ["1"]
+    waiting["input"] = ""
+    write_png(os.path.join(directory, "waiting.png"), render(waiting_state))
+    return picker
+
+
+def _status(url, data=None, method="GET"):
+    req = urllib.request.Request(url, data=data, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+def _assert_store():
+    root = os.path.dirname(HERE)
+    manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
+    assert manifest["version"] == "0.3.0-1"
+    store = manifest["store"]
+    assert len(store["summary"].strip()) <= 80
+    assert store["license"] == "MIT"
+    assert store["categories"] == ["AI"]
+    assert store["share_code"] == "GRKC"
+    assert store["author"] == {"github": "", "display_name": "pickcurious"}
+    assert store.get("source_repo") == (
+        "https://github.com/" + "patrick" + "danton-ai/cardputerzero-grok-chat"
+    )
+    assert store["screenshots"] == [
+        "screenshots/picker.png",
+        "screenshots/chat.png",
+        "screenshots/waiting.png",
+    ]
+    perms = store["permissions"]
+    assert set(perms) == {
+        "camera", "microphone", "imu", "network",
+        "additional_hardware", "background_service", "external_display",
+    }
+    assert perms["network"] is True
+    assert perms["background_service"] is False
+    assert all(value is False for key, value in perms.items() if key != "network")
+
+
+def _assert_public_tree():
+    root = os.path.dirname(HERE)
+    banned = (
+        "api2." + "cursor.sh",
+        "tail" + "9b82a6",
+        "patrick" + "danton",
+        "viper" + "26007",
+        "automations/" + "webhook",
+    )
+    skip_dirs = {".git", "dist", "__pycache__", "assets", "screenshots"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in skip_dirs]
+        for name in filenames:
+            if not name.endswith((".py", ".md", ".json", ".yml", ".yaml", ".sh", ".txt")):
+                continue
+            path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            if name == "app-builder.json":
+                allowed = "https://github.com/" + "patrick" + "danton-ai/cardputerzero-grok-chat"
+                if text.count(allowed) != 1:
+                    raise AssertionError("source_repo must appear once")
+                text = text.replace(allowed, "", 1)
+            for item in banned:
+                if item in text:
+                    raise AssertionError("{} contains {}".format(path, item))
+
+
+def self_test():
+    import ast
+    import tempfile
+
+    bots = load_bots(DEFAULT_CONFIG)
+    assert [bot["name"] for bot in bots] == ["Chief of staff"]
+    assert bots[0]["webhook"] == ""
+    assert bots[0]["id"] == "chief-of-staff"
+    _assert_public_tree()
+    _assert_store()
+    raw_config = open(DEFAULT_CONFIG, encoding="utf-8").read().lower()
+    assert "bearer" not in raw_config
+    with open(__file__, encoding="utf-8") as fh:
+        source = fh.read()
+    modules = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules.extend(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.append(node.module.split(".")[0])
+    allowed = {
+        "json", "os", "struct", "sys", "zlib", "font", "fcntl", "mmap",
+        "select", "signal", "time", "ast", "tempfile", "queue", "threading",
+        "uuid", "urllib", "http", "ipaddress", "socket", "subprocess", "io",
+    }
+    extra = set(modules) - allowed
+    assert not extra, extra
+    needed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+    needed.update("!@#$%^&*()_+-=[]{}|;:'\",.<>/?`~\\")
+    missing = [ch for ch in needed if ord(ch) not in font.SMALL["glyphs"]]
+    assert not missing, missing
+    assert safe_id(bots[0]) == "chief-of-staff"
+    assert safe_id({"id": "../x", "name": "n"}) == "x"
+    assert safe_id({"name": "Two"}) == "two"
+    assert missing_key_text("chief-of-staff") == (
+        "no key: put it in ~/.config/grok-bots/keys/chief-of-staff"
+    )
+    assert REPLY_PORT == 47615
+    assert REPLY_HOST == "0.0.0.0"
+    sample = json.dumps({"Self": {"DNSName": "cardputer.example.ts.net.", "HostName": "cardputer"}})
+    assert dns_from_tailscale_status(sample) == "cardputer.example.ts.net"
+    assert dns_from_tailscale_status("{}") is None
+    assert dns_from_tailscale_status("not-json") is None
+
+    def _boom():
+        raise OSError("tailscale missing")
+
+    assert detect_reply_host(run=lambda: sample) == "cardputer.example.ts.net"
+    assert detect_reply_host(run=_boom) is None
+    assert detect_reply_host(run=lambda: "not-json") is None
+    detected = "cardputer.example.ts.net"
+    assert resolve_reply_url(
+        "http://override.example:47615/reply", detected
+    ) == "http://override.example:47615/reply"
+    assert resolve_reply_url(" override.example.ts.net. ", detected) == (
+        "http://override.example.ts.net:{}/reply".format(REPLY_PORT)
+    )
+    assert resolve_reply_url("", detected) == "http://{}:{}/reply".format(detected, REPLY_PORT)
+    assert resolve_reply_url(None, None) is None
+    assert resolve_reply_url("ftp://override.example/reply", detected) is None
+    notice = new_state(bots)
+    notice["screen"] = "chat"
+    notice["reply_url"] = "http://device.example.ts.net:47615/reply"
+    assert chat_notice(notice, bots[0]) == NO_WEBHOOK
+    hooked = dict(bots[0])
+    hooked["webhook"] = "https://example.invalid/hook"
+    missing_host = new_state([hooked])
+    missing_host["screen"] = "chat"
+    assert chat_notice(missing_host, hooked) == NO_REPLY_HOST
+    assert text_width(CHAT_HINT, font.SMALL) < SCREEN_W - 8
+    assert key_char(KEY_F, False) == "f"
+    assert key_char(KEY_F, True) == "F"
+    assert key_char(26, False) == "!"
+    assert key_char(KEY_SPACE, False) == " "
+    assert key_char(KEY_UP, False) is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["GROK_BOTS_KEYS"] = os.path.join(tmp, "keys")
+        os.environ["GROK_BOTS_HISTORY"] = os.path.join(tmp, "history")
+        _test_ui_and_network(bots, tmp)
+
+    print("self-test ok")
+    return 0
+
+
+def _test_ui_and_network(bots, tmp):
+    state = new_state(bots)
+    home = render(state)
+    assert (home.w, home.h) == (SCREEN_W, SCREEN_H)
+    assert len(home.buf) == SCREEN_W * SCREEN_H * 3
+    assert _pixel(home, 1, HEADER_H + 4) == AMBER
+    footer = text_width("F/X select    OK open    ESC back", font.SMALL)
+    assert footer < SCREEN_W - 8
+
+    assert on_key(state, KEY_ENTER)
+    assert state["screen"] == "chat"
+    chat_surf = render(state)
+    assert chat_surf.buf != home.buf
+    assert any(_pixel(chat_surf, x, HEADER_H + 14) != BG for x in range(8, 120))
+    assert apply_esc(state, 0.1)
+    assert state["screen"] == "list" and not state["quit"]
+    assert apply_esc(state, 0.8)
+    assert state["quit"]
+
+    many = [
+        {"name": "One", "webhook": ""},
+        {"name": "Two", "webhook": "https://example.invalid/hook", "note": "kept"},
+        {"name": "Three", "webhook": ""},
+        {"name": "Four", "webhook": ""},
+        {"name": "Five", "webhook": ""},
+    ]
+    state = new_state(many)
+    on_key(state, KEY_X)
+    assert state["index"] == 1
+    on_key(state, KEY_DOWN)
+    assert state["index"] == 2
+    on_key(state, KEY_F)
+    assert state["index"] == 1
+    on_key(state, KEY_Z)
+    assert state["index"] == 0
+    on_key(state, KEY_C)
+    assert state["index"] == 1
+    on_key(state, KEY_UP)
+    assert state["index"] == 0
+    on_key(state, KEY_RIGHT)
+    assert state["index"] == 1
+    assert many[1]["note"] == "kept"
+    on_key(state, KEY_ENTER)
+    assert state["screen"] == "chat"
+    opened = render(state)
+    assert any(_pixel(opened, x, HEADER_H + 14) != BG for x in range(8, 120))
+
+    info = {
+        "xres": 320,
+        "yres": 170,
+        "xoffset": 0,
+        "yoffset": 0,
+        "bpp": 16,
+        "channels": ((11, 5), (5, 6), (0, 5)),
+        "line_length": 640,
+        "smem_len": 640 * 170,
+    }
+    red = bytearray([255, 0, 0]) * (SCREEN_W * SCREEN_H)
+    target = MemoryTarget(info["smem_len"])
+    blit_rgb(target, red, info)
+    assert target.buf[0:2] == b"\x00\xf8"
+
+    png = home.png()
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    width, height = struct.unpack(">II", png[16:24])
+    assert (width, height) == (SCREEN_W, SCREEN_H)
+
+    icon = draw_icon()
+    assert (icon.w, icon.h) == (256, 256)
+
+    try:
+        load_bots(os.path.join(HERE, "font.py"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("font.py should not parse as bot config")
+
+    cfg = os.path.join(tmp, "bots.json")
+    with open(cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "reply_url": "http://file.test/reply",
+            "bots": [{"name": "N", "webhook": ""}],
+        }, fh)
+    loaded, file_reply = load_config(cfg)
+    assert loaded[0]["name"] == "N"
+    assert file_reply == "http://file.test/reply"
+
+    shots = os.path.join(tmp, "shots")
+    dump_screenshots(shots, new_state(bots))
+    for name in ("picker.png", "chat.png", "waiting.png"):
+        data = open(os.path.join(shots, name), "rb").read()
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        w, h = struct.unpack(">II", data[16:24])
+        assert (w, h) == (SCREEN_W, SCREEN_H)
+    assert open(os.path.join(shots, "chat.png"), "rb").read() != open(os.path.join(shots, "waiting.png"), "rb").read()
+    assert open(os.path.join(shots, "picker.png"), "rb").read() != open(os.path.join(shots, "chat.png"), "rb").read()
+
+    _test_typing(bots)
+    _test_history_cap()
+    _test_bind_and_source()
+    _test_reply_server()
+    _test_webhook(tmp)
+
+
+def _type(state, text, shift=False):
+    for ch in text:
+        code = next(code for code, glyph in LETTERS.items() if glyph == ch.lower())
+        assert on_key(state, code, shift or ch.isupper())
+
+
+def _test_typing(bots):
+    bot = dict(bots[0])
+    bot["webhook"] = "https://example.invalid/hook"
+    state = new_state([bot])
+    state["assume_key"] = True
+    state["reply_url"] = "http://device.example.ts.net:47615/reply"
+    state["screen"] = "chat"
+    state["history_dir"] = None
+    _type(state, "Hi")
+    chat = state["chats"]["chief-of-staff"]
+    assert chat["input"] == "Hi"
+    assert on_key(state, KEY_BACKSPACE)
+    assert chat["input"] == "H"
+    assert on_key(state, 26)
+    assert chat["input"] == "H!"
+    for _ in range(8):
+        chat["messages"].append({"role": "me", "text": "line", "id": str(len(chat["messages"]))})
+    assert on_key(state, KEY_UP)
+    assert chat["scroll"] == 1
+    assert on_key(state, KEY_F)
+    assert chat["input"].endswith("f")
+    assert chat["scroll"] == 1
+    assert on_key(state, KEY_DOWN)
+    assert chat["scroll"] == 0
+    bare = new_state(bots)
+    bare["screen"] = "chat"
+    bare["keys_dir"] = os.path.join(bare["keys_dir"], "missing")
+    bare["history_dir"] = None
+    assert not on_key(bare, KEY_F)
+    assert "chief-of-staff" not in bare["chats"]
+
+
+def _test_history_cap():
+    state = new_state([])
+    messages = [{"role": "me", "text": str(i), "id": str(i)} for i in range(60)]
+    save_history(state, "chief-of-staff", messages)
+    loaded = load_history(state, "chief-of-staff")
+    assert [msg["text"] for msg in loaded] == [str(i) for i in range(10, 60)]
+
+
+def _test_bind_and_source():
+    assert reply_source_allowed("100.64.0.1")
+    assert reply_source_allowed("100.127.255.254")
+    assert reply_source_allowed("fd7a:115c:a1e0::1")
+    assert reply_source_allowed("fd7a:115c:a1e0:ffff::abcd")
+    assert reply_source_allowed("::ffff:100.64.0.2")
+    for blocked in (
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "127.0.0.2",
+        "192.168.1.20",
+        "10.0.0.5",
+        "100.63.255.255",
+        "100.128.0.1",
+        "fd7a:115c:a1e1::1",
+        "::1",
+        "localhost",
+        "",
+    ):
+        assert not reply_source_allowed(blocked), blocked
+
+    class Gate:
+        client_address = ("192.168.4.4", 9)
+        path = "/reply"
+        command = "POST"
+
+        def _send(self, code, body):
+            self.code = code
+
+    gate = Gate()
+    ReplyHandler._route(gate)
+    assert gate.code == 403
+
+    state = new_state([])
+    state["history_dir"] = None
+    server = start_reply_server(state, port=0)
+    try:
+        names = [item.socket.getsockname()[0] for item in server.servers]
+        assert names[0] == "0.0.0.0"
+        assert "127.0.0.1" not in names
+        port = server.server_address[1]
+        assert _status(
+            "http://127.0.0.1:{}/reply".format(port),
+            json.dumps({"conversation_id": "c", "in_reply_to": "m", "text": "ok"}).encode(),
+            "POST",
+        ) == 403
+    finally:
+        stop_server(server)
+
+
+def _deliver(state, path, payload=None, source="100.64.0.8", method="POST", raw=None, length=None):
+    import io
+
+    if raw is None:
+        raw = b"" if payload is None else json.dumps(payload).encode("utf-8")
+    handler = ReplyHandler.__new__(ReplyHandler)
+    handler.client_address = (source, 1)
+    handler.path = path
+    handler.command = method
+    handler.requestline = "{} {} HTTP/1.0".format(method, path)
+    handler.request_version = "HTTP/1.0"
+    handler.rfile = io.BytesIO(raw)
+    handler.wfile = io.BytesIO()
+    handler.close_connection = True
+    handler.server = type("Box", (), {"state": state})()
+    if length is False:
+        handler.headers = {}
+    else:
+        handler.headers = {"Content-Length": str(len(raw) if length is None else length)}
+
+    def capture(code, message=None):
+        handler.code = code
+        BaseHTTPRequestHandler.send_response(handler, code, message)
+
+    handler.send_response = capture
+    handler._route()
+    return handler.code
+
+
+def _test_reply_server():
+    bots = [
+        {"id": "chief-of-staff", "name": "Chief of staff", "webhook": "http://127.0.0.1/unused"},
+        {"id": "other", "name": "Other", "webhook": "http://127.0.0.1/unused"},
+    ]
+    state = new_state(bots)
+    state["history_dir"] = state["history_dir"]
+    chief = ensure_chat(state, bots[0])
+    other = ensure_chat(state, bots[1])
+    chief["conversation_id"] = "conv-a"
+    other["conversation_id"] = "conv-b"
+    chief["messages"] = [
+        {"role": "me", "text": "one", "id": "msg-1"},
+        {"role": "me", "text": "two", "id": "msg-2"},
+    ]
+    chief["pending"] = ["msg-1", "msg-2"]
+
+    def post(path, payload=None, method="POST", raw=None, length=None):
+        return _deliver(state, path, payload, method=method, raw=raw, length=length)
+
+    assert post("/reply", {
+        "conversation_id": "conv-a",
+        "in_reply_to": "msg-1",
+        "text": "hello back",
+    }) == 200
+    assert drain_inbox(state)
+    assert chief["messages"][-1]["text"] == "hello back"
+    assert chief["messages"][-1]["role"] == "bot"
+    assert chief["pending"] == ["msg-2"]
+    assert other["messages"] == []
+    saved = json.load(open(os.path.join(state["history_dir"], "chief-of-staff.json"), encoding="utf-8"))
+    assert saved[-1]["text"] == "hello back"
+
+    assert post("/reply", {
+        "conversation_id": "conv-b",
+        "in_reply_to": "nope",
+        "text": "for the other bot",
+    }) == 200
+    assert drain_inbox(state)
+    assert other["messages"][-1]["text"] == "for the other bot"
+    assert chief["pending"] == ["msg-2"]
+    assert WAITING in [line for _color, line in transcript_lines(chief)]
+
+    assert post("/reply", {
+        "conversation_id": "missing",
+        "in_reply_to": "msg-2",
+        "text": "nobody",
+    }) == 200
+    drain_inbox(state)
+    assert chief["pending"] == ["msg-2"]
+    assert all(msg["text"] != "nobody" for msg in chief["messages"])
+
+    assert post("/nope", {"text": "x"}) == 404
+    assert post("/reply", method="GET", raw=b"") == 405
+    assert post("/reply", method="PUT", raw=b"{}") == 405
+    assert post("/reply", {"text": 1}) == 400
+    assert post("/reply", raw=b"x" * (MAX_BODY + 1), length=False) == 413
+    assert chief["pending"] == ["msg-2"]
+    assert _deliver(state, "/reply", {"text": "nope"}, source="127.0.0.1") == 403
+
+
+class _CaptureHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        self.server.captured.append({
+            "path": self.path,
+            "headers": {key.lower(): value for key, value in self.headers.items()},
+            "body": json.loads(raw.decode("utf-8")),
+        })
+        code = 503 if self.path == "/fail" else 204
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def _test_webhook(tmp):
+    secret = "test-secret-key"
+    keys = os.path.join(tmp, "send-keys")
+    os.makedirs(keys)
+    with open(os.path.join(keys, "chief-of-staff"), "w", encoding="utf-8") as fh:
+        fh.write("  " + secret + "\nignored\n")
+    assert read_key("chief-of-staff", keys) == secret
+
+    catcher = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    catcher.captured = []
+    ready = threading.Event()
+    thread = threading.Thread(target=_serve, args=(catcher, ready), daemon=True)
+    thread.start()
+    catcher.thread = thread
+    ready.wait(timeout=2)
+    closed = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    closed_port = closed.server_address[1]
+    closed.server_close()
+    try:
+        port = catcher.server_address[1]
+        bot = {
+            "id": "chief-of-staff",
+            "name": "Chief of staff",
+            "webhook": "http://127.0.0.1:{}/hook".format(port),
+        }
+        state = new_state([bot])
+        state["keys_dir"] = keys
+        state["history_dir"] = os.path.join(tmp, "send-history")
+        reply = "http://device.example.ts.net:47615/reply"
+        state["reply_url"] = reply
+        state["screen"] = "chat"
+        state["sync_send"] = True
+        _type(state, "hi")
+        assert on_key(state, KEY_ENTER)
+        assert len(catcher.captured) == 1
+        got = catcher.captured[0]
+        assert got["path"] == "/hook"
+        assert got["headers"]["content-type"] == "application/json"
+        assert got["headers"]["authorization"] == "Bearer " + secret
+        assert set(got["body"]) == {"conversation_id", "message_id", "text", "reply_url"}
+        assert got["body"]["text"] == "hi"
+        assert got["body"]["reply_url"] == reply
+        uuid.UUID(got["body"]["conversation_id"])
+        uuid.UUID(got["body"]["message_id"])
+        chat = state["chats"]["chief-of-staff"]
+        assert chat["pending"] == [got["body"]["message_id"]]
+        assert chat["input"] == ""
+        saved = open(os.path.join(state["history_dir"], "chief-of-staff.json"), encoding="utf-8").read()
+        assert secret not in saved
+        assert "Bearer" not in saved
+
+        _type(state, "yo")
+        assert on_key(state, KEY_ENTER)
+        second = catcher.captured[1]["body"]
+        assert second["conversation_id"] == got["body"]["conversation_id"]
+        assert second["message_id"] != got["body"]["message_id"]
+        assert second["text"] == "yo"
+
+        chat["input"] = "again"
+        before = len(catcher.captured)
+        assert not on_key(state, KEY_ENTER, repeat=True)
+        assert len(catcher.captured) == before
+        assert chat["input"] == "again"
+        chat["input"] = ""
+
+        bot["webhook"] = "http://127.0.0.1:{}/fail".format(port)
+        _type(state, "nope")
+        assert on_key(state, KEY_ENTER)
+        assert chat["messages"][-1]["text"] == "send failed: HTTP 503"
+        assert "nope" not in chat["pending"]
+
+        bot["webhook"] = "http://127.0.0.1:{}/hook".format(closed_port)
+        _type(state, "offline")
+        assert on_key(state, KEY_ENTER)
+        assert chat["messages"][-1]["text"] == "send failed: no network"
+
+        bot["webhook"] = ""
+        before = len(chat["messages"])
+        assert chat_notice(state, bot) == NO_WEBHOOK
+        assert not on_key(state, KEY_ENTER)
+        assert len(chat["messages"]) == before
+        assert chat["input"] == ""
+    finally:
+        stop_server(catcher)
+
+
+def _pixel(surf, x, y):
+    i = (y * surf.w + x) * 3
+    return (surf.buf[i], surf.buf[i + 1], surf.buf[i + 2])
+
+
+def main(argv):
+    if "--self-test" in argv:
+        return self_test()
+    if "--write-icon" in argv:
+        path = argv[argv.index("--write-icon") + 1]
+        write_png(path, draw_icon())
+        return 0
+
+    message = None
+    bots = []
+    file_reply = None
+    try:
+        bots, file_reply = load_config(resolve_config())
+    except (OSError, ValueError) as exc:
+        message = str(exc)
+    state = new_state(bots, message)
+
+    if "--dump-screenshots" in argv:
+        directory = argv[argv.index("--dump-screenshots") + 1]
+        dump_screenshots(directory, state)
+        return 0
+
+    state["reply_url"] = resolve_reply_url(file_reply, detect_reply_host())
+
+    if not sys.platform.startswith("linux"):
+        print("grok-bots draws to the Linux framebuffer.", file=sys.stderr)
+        return 1
+    try:
+        return run_device(state)
+    except OSError as exc:
+        print("grok-bots: {}".format(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
