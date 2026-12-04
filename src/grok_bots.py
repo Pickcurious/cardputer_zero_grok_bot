@@ -1394,9 +1394,7 @@ def _assert_store():
     assert store["categories"] == ["AI"]
     assert store["share_code"] == "GRKC"
     assert store["author"] == {"github": "", "display_name": "pickcurious"}
-    assert store.get("source_repo") == (
-        "https://github.com/" + "patrick" + "danton-ai/cardputerzero-grok-chat"
-    )
+    assert store.get("source_repo") == "https://github.com/Pickcurious/cardputerzero-grok-chat"
     assert store["screenshots"] == [
         "screenshots/picker.png",
         "screenshots/chat.png",
@@ -1431,7 +1429,7 @@ def _assert_public_tree():
             with open(path, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
             if name == "app-builder.json":
-                allowed = "https://github.com/" + "patrick" + "danton-ai/cardputerzero-grok-chat"
+                allowed = "https://github.com/Pickcurious/cardputerzero-grok-chat"
                 if text.count(allowed) != 1:
                     raise AssertionError("source_repo must appear once")
                 text = text.replace(allowed, "", 1)
