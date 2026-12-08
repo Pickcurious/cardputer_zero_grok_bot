@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 python3 src/grok_bots.py --self-test
 mkdir -p screenshots assets dist
 python3 src/grok_bots.py --dump-screenshots screenshots
-python3 src/grok_bots.py --write-icon assets/grok-bots.png
 
 VERSION=$(python3 -c 'import json; print(json.load(open("app-builder.json"))["version"])')
 PKG=$(python3 -c 'import json; print(json.load(open("app-builder.json"))["package_name"])')
@@ -77,7 +76,7 @@ import tarfile
 deb = sys.argv[1]
 info = subprocess.check_output(["dpkg-deb", "-I", deb], text=True)
 listing = subprocess.check_output(["dpkg-deb", "-c", deb], text=True)
-for field in ("Architecture: arm64", "Depends: python3", "Package: grok-bots", "Version: 0.3.0-1"):
+for field in ("Architecture: arm64", "Depends: python3", "Package: grok-bots", "Version: 0.3.1-1"):
     if field not in info:
         raise SystemExit("control missing " + field)
 if "systemd" in listing:
