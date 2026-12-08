@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 python3 src/grok_bots.py --self-test
 mkdir -p screenshots assets dist
 python3 src/grok_bots.py --dump-screenshots screenshots
-python3 src/grok_bots.py --write-icon assets/grok-bots.png
 
 VERSION=$(python3 -c 'import json; print(json.load(open("app-builder.json"))["version"])')
 PKG=$(python3 -c 'import json; print(json.load(open("app-builder.json"))["package_name"])')
