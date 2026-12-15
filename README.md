@@ -21,13 +21,26 @@ The package depends only on `python3`. Install Tailscale yourself. It draws on t
 `USER` is the username from the first-boot wizard.
 
 ```bash
-scp dist/grok-bots_0.3.2-1_arm64.deb USER@DEVICE:/tmp/
+scp dist/grok-bots_0.3.3-1_arm64.deb USER@DEVICE:/tmp/
 ssh USER@DEVICE
-sudo apt install /tmp/grok-bots_0.3.2-1_arm64.deb
+sudo apt install /tmp/grok-bots_0.3.3-1_arm64.deb
 systemctl --user restart APPLaunch
 ```
 
-From the directory that contains the file, `sudo apt install ./grok-bots_0.3.2-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
+From the directory that contains the file, `sudo apt install ./grok-bots_0.3.3-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
+
+## Device test
+
+Copy `grok-bots_0.3.3-1_arm64.deb` onto the CardputerZero, then, in the directory that contains the file:
+
+```bash
+sudo dpkg -i grok-bots_0.3.3-1_arm64.deb
+/usr/share/grok-bots/setup-voice.sh
+```
+
+Hold **ESC** until Grok Bots quits if it is already open. Open it again from HOME, open a bot, and hold **Tab**. Release Tab. The words land in the input box. Edit them, then **OK / Enter** sends.
+
+The footer `No speech model` means the model directory is missing. The footer `No speech engine` means the venv at `~/.local/share/grok-bots/venv` cannot import vosk. Both mean: run `/usr/share/grok-bots/setup-voice.sh` again, then reopen the app. `Mic not available` after a fresh install usually means the `audio` group has not applied yet. Log out and back in, then open the app again.
 
 The install adds each user under `/home` to the `video`, `input`, and `audio` groups. That applies on the next login. If the screen stays black, keys do nothing, or Tab says `Mic not available`, reboot once, then open the app again.
 
@@ -99,7 +112,7 @@ The device sends `Authorization: Bearer` with the key from `~/.config/grok-bots/
 
 ## Keys
 
-On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. Hold **Tab** to talk. Release it and the words go into the input box; edit them, then send. The footer says so when the microphone, speech engine, or speech model is missing. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen and cancels a recording. Hold **ESC** to leave the app. Model setup is in [docs/voice-plan.md](docs/voice-plan.md).
+On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. Hold **Tab** to talk. Release it and the words go into the input box; edit them, then send. The footer `No speech model` or `No speech engine` means `/usr/share/grok-bots/setup-voice.sh` has not finished. The footer says so when the microphone is missing too. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen and cancels a recording. Hold **ESC** to leave the app. Model setup is in [docs/voice-plan.md](docs/voice-plan.md).
 
 ## Build
 
@@ -110,7 +123,7 @@ sudo apt install python3 dpkg-dev
 ./packaging/build-deb.sh
 ```
 
-The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.2-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
+The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.3-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
 
 ## Uninstall
 

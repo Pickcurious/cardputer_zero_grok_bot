@@ -172,21 +172,28 @@ Do not add whisper.cpp, and do not add a cloud key, unless a later test on the d
 
 ### Install on the device
 
-Not part of the deb. `alsa-utils` may already be on the image, because the peripheral guide runs `arecord`.
+The core deb does not contain the model. Version 0.3.3-1 ships `/usr/share/grok-bots/setup-voice.sh`. Run it as the device user, not root. It checks free memory and disk, creates `~/.local/share/grok-bots/venv`, installs the `vosk` package into that venv, and downloads `vosk-model-small-en-us-0.15` from alphacephei.com into `~/.config/grok-bots/vosk-model`. Debian's externally managed Python refuses a system-wide pip install, so the app launcher uses the venv interpreter when that file exists. The app also adds that venv's `site-packages` if it is started with system `python3`.
 
-```bash
-sudo apt install alsa-utils python3-pip
-python3 -m pip install --user vosk
-mkdir -p ~/.config/grok-bots
-curl -L -o /tmp/vosk-small.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
-unzip /tmp/vosk-small.zip -d ~/.config/grok-bots/vosk-model
-```
+`sudo` runs only when `unzip` or `python3-venv` is missing. Running the script again skips work that is already done.
 
 The app accepts either `~/.config/grok-bots/vosk-model/conf/model.conf` or one model directory unzipped inside that folder. `GROK_BOTS_VOSK_MODEL` can point at the model directory.
 
-Vosk's install page still says Python 3.5 through 3.9. Trixie is Python 3.13. The aarch64 wheel is a cffi binding (`py3-none`), so it may import anyway. If it does not, the footer says `No speech engine` and the chat still works. That path was not tried on a CardputerZero in this change.
+Vosk's install page still says Python 3.5 through 3.9. Trixie is Python 3.13. The aarch64 wheel is a cffi binding (`py3-none`). The script prints `vosk import ok` when the venv can import it. If it cannot, the footer says `No speech engine`.
 
 https://alphacephei.com/vosk/install
+
+### Device test
+
+From the directory that contains the deb:
+
+```bash
+sudo dpkg -i grok-bots_0.3.3-1_arm64.deb
+/usr/share/grok-bots/setup-voice.sh
+```
+
+Hold ESC until Grok Bots quits if it is already open. Open it from HOME, open a bot, and hold Tab. Release Tab. The words land in the input box. Edit them, then OK / Enter sends.
+
+The footer `No speech model` means `$HOME/.config/grok-bots/vosk-model` has no `conf/model.conf`. The footer `No speech engine` means `~/.local/share/grok-bots/venv` cannot import vosk. Run `/usr/share/grok-bots/setup-voice.sh` again, then reopen the app. `Mic not available` after install usually means the `audio` group is not active yet. Log out and back in.
 
 ## What the prototype does
 
@@ -195,8 +202,8 @@ https://alphacephei.com/vosk/install
 - The transcript is appended to the input box, capped at 400 characters. It is not posted to the webhook.
 - Footer, and the process keeps running:
   - `No microphone` when `/proc/asound` has no capture card
-  - `No speech model` when the Vosk directory is absent
-  - `No speech engine` when the `vosk` module is not installed
+  - `No speech model` when the Vosk directory is absent. Run `/usr/share/grok-bots/setup-voice.sh`.
+  - `No speech engine` when the venv cannot import `vosk`. Run `/usr/share/grok-bots/setup-voice.sh`.
   - `No recorder` when `arecord` is not installed
   - `Mic not available` when the device will not open
   - `Not enough memory` when available RAM is under 160 MB

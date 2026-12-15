@@ -790,9 +790,34 @@ def memory_too_low(text=None):
     return kb < VOICE_MIN_FREE_KB
 
 
+def venv_site_packages(root=None):
+    """site-packages for the optional voice venv. One Python version lives there."""
+    if root is None:
+        root = os.path.join(
+            os.path.expanduser("~"), ".local", "share", "grok-bots", "venv", "lib"
+        )
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        if not name.startswith("python"):
+            continue
+        site = os.path.join(root, name, "site-packages")
+        if os.path.isdir(site):
+            found.append(site)
+    if not found:
+        return None
+    return sorted(found)[0]
+
+
 def vosk_module():
     import importlib
 
+    site = venv_site_packages()
+    if site and site not in sys.path:
+        sys.path.insert(0, site)
     try:
         return importlib.import_module("vosk")
     except ImportError:
@@ -2402,7 +2427,7 @@ def _status(url, data=None, method="GET"):
 def _assert_store():
     root = os.path.dirname(HERE)
     manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
-    assert manifest["version"] == "0.3.2-1"
+    assert manifest["version"] == "0.3.3-1"
     store = manifest["store"]
     assert len(store["summary"].strip()) <= 80
     assert store["license"] == "MIT"
@@ -2693,6 +2718,11 @@ def _test_voice(bots):
         "/tmp/grok-voice.wav",
     ]
     assert capture_device("/no/such/cards", "/no/such/pcm") is None
+    with tempfile.TemporaryDirectory() as tmp:
+        assert venv_site_packages(os.path.join(tmp, "missing")) is None
+        site = os.path.join(tmp, "lib", "python3.13", "site-packages")
+        os.makedirs(site)
+        assert venv_site_packages(os.path.join(tmp, "lib")) == site
 
     with tempfile.TemporaryDirectory() as tmp:
         assert resolve_model_dir(tmp) is None

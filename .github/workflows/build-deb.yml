@@ -16,7 +16,5 @@ jobs:
       - name: Upload deb and screenshots
         uses: actions/upload-artifact@v4
         with:
-          name: grok-bots-arm64
-          path: |
-            dist/*.deb
-            screenshots/*.png
+          name: grok-bots_0.3.3-1_arm64
+          path: dist/grok-bots_0.3.3-1_arm64.deb
