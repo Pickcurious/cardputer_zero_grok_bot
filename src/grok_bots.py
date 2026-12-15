@@ -45,13 +45,16 @@ INPUT_H = 22
 KEY_ESC = 1
 KEY_BACKSPACE = 14
 KEY_ENTER = 28
+KEY_LEFTCTRL = 29
 KEY_F = 33
+KEY_L = 38
 KEY_LEFTSHIFT = 42
 KEY_Z = 44
 KEY_X = 45
 KEY_C = 46
 KEY_RIGHTSHIFT = 54
 KEY_SPACE = 57
+KEY_RIGHTCTRL = 97
 KEY_KPENTER = 96
 KEY_UP = 103
 KEY_PAGEUP = 104
@@ -62,6 +65,7 @@ KEY_PAGEDOWN = 109
 KEY_DELETE = 111
 
 SHIFT_KEYS = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}
+CTRL_KEYS = {KEY_LEFTCTRL, KEY_RIGHTCTRL}
 DELETE_KEYS = {KEY_BACKSPACE, KEY_DELETE}
 SCROLL_OLDER = {KEY_UP, KEY_LEFT, KEY_PAGEUP}
 SCROLL_NEWER = {KEY_DOWN, KEY_RIGHT, KEY_PAGEDOWN}
@@ -98,7 +102,12 @@ MAX_INPUT = 400
 MAX_TEXT = 4000
 MAX_MEMORY = 200
 MAX_DISK = 50
-CHAT_HINT = "OK send   Fn+F/X scroll   ESC back"
+CHAT_HINT = "OK send   Fn+F/X scroll   Ctrl+L clear   ESC"
+CLEAR_HINT = "clear? OK confirm   ESC cancel"
+# BQ27220 gauge. APPLaunch reads these in cp0_lvgl_bq27220.cpp.
+POWER_SUPPLY_ROOT = "/sys/class/power_supply"
+WIRELESS_PATH = "/proc/net/wireless"
+STATUS_REFRESH_SEC = 15
 
 PREV_KEYS = {KEY_UP, KEY_F, KEY_LEFT, KEY_Z}
 NEXT_KEYS = {KEY_DOWN, KEY_X, KEY_RIGHT, KEY_C}
@@ -241,14 +250,197 @@ def draw_footer(surf, label):
     draw_text(surf, x, y, label, MUTED, face)
 
 
-def draw_header(surf, title, side):
+def _read_sysfs(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def parse_battery(capacity, status):
+    if capacity is None:
+        return None
+    text = str(capacity).strip()
+    if not text or not text.lstrip("-").isdigit():
+        return None
+    percent = int(text)
+    if percent < 0 or percent > 100:
+        return None
+    charging = isinstance(status, str) and status.strip() == "Charging"
+    return {"percent": percent, "charging": charging}
+
+
+def _battery_dirs(root):
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    ranked = []
+    for name in names:
+        if not name or name.startswith("."):
+            continue
+        directory = os.path.join(root, name)
+        if not os.path.isdir(directory):
+            continue
+        if _read_sysfs(os.path.join(directory, "type")) != "Battery":
+            continue
+        low = name.lower()
+        if "bq27220" in low:
+            score = 2
+        elif "bq27" in low:
+            score = 1
+        else:
+            score = 0
+        ranked.append((-score, name, directory))
+    ranked.sort()
+    return [item[2] for item in ranked]
+
+
+def read_battery(root=POWER_SUPPLY_ROOT):
+    try:
+        for directory in _battery_dirs(root):
+            parsed = parse_battery(
+                _read_sysfs(os.path.join(directory, "capacity")),
+                _read_sysfs(os.path.join(directory, "status")),
+            )
+            if parsed is not None:
+                return parsed
+    except OSError:
+        return None
+    return None
+
+
+def _wifi_bars(percent):
+    if percent >= 80:
+        return 4
+    if percent >= 55:
+        return 3
+    if percent >= 30:
+        return 2
+    if percent > 0:
+        return 1
+    return 0
+
+
+def _wifi_percent(link):
+    if link <= 0:
+        return 0
+    if link > 70:
+        return 100 if link > 100 else link
+    return (link * 100) // 70
+
+
+def parse_wireless(text):
+    if not isinstance(text, str):
+        return None
+    best = None
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw or raw.startswith("Inter") or raw.startswith("face") or ":" not in raw:
+            continue
+        _name, rest = raw.split(":", 1)
+        parts = rest.split()
+        if len(parts) < 2:
+            continue
+        token = parts[1].rstrip(".")
+        if not token.lstrip("-").isdigit():
+            continue
+        link = int(token)
+        if best is None or link > best:
+            best = link
+    if best is None:
+        return {"connected": False, "bars": 0, "percent": 0}
+    percent = _wifi_percent(best)
+    if percent <= 0:
+        return {"connected": False, "bars": 0, "percent": 0}
+    return {"connected": True, "bars": _wifi_bars(percent), "percent": percent}
+
+
+def read_wifi(path=WIRELESS_PATH):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    return parse_wireless(text)
+
+
+def poll_status(state, now, power_root=None, wireless_path=None):
+    last = state.get("status_at")
+    if last is not None and now - last < STATUS_REFRESH_SEC:
+        return False
+    try:
+        battery = read_battery(power_root or POWER_SUPPLY_ROOT)
+        wifi = read_wifi(wireless_path or WIRELESS_PATH)
+    except OSError:
+        return False
+    changed = battery != state.get("battery") or wifi != state.get("wifi")
+    state["battery"] = battery
+    state["wifi"] = wifi
+    state["status_at"] = now
+    return changed
+
+
+def _battery_label(battery):
+    mark = "+" if battery.get("charging") else ""
+    return "{}%{}".format(battery["percent"], mark)
+
+
+def _status_width(battery, wifi):
+    width = 0
+    if wifi is not None:
+        width += 11
+    if battery is not None:
+        if width:
+            width += 6
+        width += text_width(_battery_label(battery), font.SMALL)
+    return width
+
+
+def _draw_wifi(surf, x, wifi):
+    heights = (4, 7, 10, 13)
+    base = 8 + 13
+    filled = wifi["bars"] if wifi.get("connected") else 0
+    for index, height in enumerate(heights):
+        color = INK if index < filled else LINE
+        surf.fill(x + index * 3, base - height, 2, height, color)
+
+
+def _draw_status(surf, right, battery, wifi):
+    if battery is not None:
+        label = _battery_label(battery)
+        width = text_width(label, font.SMALL)
+        x = right - width
+        y = (HEADER_H - font.SMALL["height"]) // 2
+        color = AMBER if battery.get("charging") else INK
+        draw_text(surf, x, y, label, color, font.SMALL)
+        right = x - 6
+    if wifi is not None:
+        _draw_wifi(surf, right - 11, wifi)
+
+
+def draw_header(surf, title, side, battery=None, wifi=None):
     surf.fill(0, 0, SCREEN_W, HEADER_H, HEADER)
     surf.fill(0, HEADER_H - 1, SCREEN_W, 1, LINE)
     face = font.UI
     y = (HEADER_H - face["height"]) // 2
     side_w = text_width(side, face) if side else 0
-    title_max = SCREEN_W - 20 - (side_w + 12 if side else 0)
+    stat_w = _status_width(battery, wifi)
+    gap = 8 if stat_w and side_w else 0
+    right_w = side_w + stat_w + gap
+    title_max = SCREEN_W - 20 - (right_w + 12 if right_w else 0)
+    if stat_w and title_max < 48:
+        battery = None
+        wifi = None
+        stat_w = 0
+        gap = 0
+        right_w = side_w
+        title_max = SCREEN_W - 20 - (right_w + 12 if right_w else 0)
     draw_text(surf, 10, y, fit_text(title, face, title_max), INK, face)
+    if stat_w:
+        status_right = SCREEN_W - 10 - (side_w + gap if side_w else 0)
+        _draw_status(surf, status_right, battery, wifi)
     if side:
         draw_text(surf, SCREEN_W - 10 - side_w, y, side, AMBER, face)
 
@@ -262,7 +454,7 @@ def draw_list(surf, state):
     bots = state["bots"]
     count = len(bots)
     side = "{}/{}".format(state["index"] + 1, count) if count else "0"
-    draw_header(surf, "Grok Bots", side)
+    draw_header(surf, "Grok Bots", side, state.get("battery"), state.get("wifi"))
     body_top = HEADER_H
     if state["message"]:
         y = body_top + 8
@@ -391,7 +583,7 @@ def draw_notice(surf, text):
 def draw_chat(surf, state):
     surf.fill(0, 0, SCREEN_W, SCREEN_H, BG)
     bot = state["bots"][state["index"]]
-    draw_header(surf, bot["name"], "")
+    draw_header(surf, bot["name"], "", state.get("battery"), state.get("wifi"))
     notice = chat_notice(state, bot)
     if notice:
         draw_notice(surf, notice)
@@ -411,7 +603,11 @@ def draw_chat(surf, state):
         draw_text(surf, 8, y, text, color, font.SMALL)
         y += pitch
     draw_input(surf, chat["input"])
-    draw_footer(surf, state.get("server_error") or CHAT_HINT)
+    if chat.get("confirm_clear"):
+        hint = CLEAR_HINT
+    else:
+        hint = state.get("server_error") or CHAT_HINT
+    draw_footer(surf, hint)
 
 
 def render(state):
@@ -434,11 +630,31 @@ def nudge_scroll(chat, delta):
     return True
 
 
-def on_chat_key(state, code, shift, repeat):
+def clear_chat(state, bot):
+    chat = ensure_chat(state, bot)
+    chat["messages"] = []
+    chat["scroll"] = 0
+    chat["confirm_clear"] = False
+    save_history(state, safe_id(bot), [])
+    return True
+
+
+def on_chat_key(state, code, shift, repeat, ctrl=False):
     bot = state["bots"][state["index"]]
     if chat_notice(state, bot):
         return False
     chat = ensure_chat(state, bot)
+    if chat.get("confirm_clear"):
+        if repeat:
+            return False
+        if code in CONFIRM_KEYS or (ctrl and code == KEY_L):
+            return clear_chat(state, bot)
+        return False
+    if ctrl and code == KEY_L:
+        if repeat:
+            return False
+        chat["confirm_clear"] = True
+        return True
     if code in SCROLL_OLDER:
         step = visible_chat_rows() if code == KEY_PAGEUP else 1
         return nudge_scroll(chat, step)
@@ -461,8 +677,14 @@ def on_chat_key(state, code, shift, repeat):
     return True
 
 
-def on_key(state, code, shift=False, repeat=False):
+def on_key(state, code, shift=False, repeat=False, ctrl=False):
     if code == KEY_ESC:
+        if state["screen"] == "chat" and state.get("bots"):
+            bot = state["bots"][state["index"]]
+            chat = state["chats"].get(safe_id(bot))
+            if chat and chat.get("confirm_clear"):
+                chat["confirm_clear"] = False
+                return True
         if state["screen"] == "chat":
             state["screen"] = "list"
         else:
@@ -471,7 +693,7 @@ def on_key(state, code, shift=False, repeat=False):
     if state["message"] or not state["bots"]:
         return False
     if state["screen"] == "chat":
-        return on_chat_key(state, code, shift, repeat)
+        return on_chat_key(state, code, shift, repeat, ctrl)
     count = len(state["bots"])
     if code in PREV_KEYS:
         state["index"] = (state["index"] - 1) % count
@@ -612,6 +834,9 @@ def new_state(bots, message=None):
         "server_error": None,
         "idle_dim": IDLE_DIM_SEC,
         "idle_off": IDLE_OFF_SEC,
+        "battery": None,
+        "wifi": None,
+        "status_at": None,
     }
 
 
@@ -1556,10 +1781,13 @@ def run_device(state):
 
         idle = IdlePower(dim_after, off_after, backlight, blank, time.monotonic())
         holder[0] = idle
+        now = time.monotonic()
+        poll_status(state, now)
         present(info, render(state))
         pending = bytearray()
         esc_down = None
         shifts = set()
+        ctrls = set()
         while not state["quit"]:
             now = time.monotonic()
             try:
@@ -1570,7 +1798,7 @@ def run_device(state):
                 break
             now = time.monotonic()
             idle.poll(now)
-            changed = False
+            changed = poll_status(state, now)
             if drain_inbox(state):
                 idle.wake(now)
                 changed = True
@@ -1580,7 +1808,15 @@ def run_device(state):
                         break
                     swallowed, redraw = handle_idle_key(idle, shifts, code, value, now)
                     if swallowed:
+                        if value == 0 and code in CTRL_KEYS:
+                            ctrls.discard(code)
                         changed = redraw or changed
+                        continue
+                    if code in CTRL_KEYS:
+                        if value == 0:
+                            ctrls.discard(code)
+                        else:
+                            ctrls.add(code)
                         continue
                     if code in SHIFT_KEYS:
                         if value == 0:
@@ -1598,7 +1834,7 @@ def run_device(state):
                             state["quit"] = True
                         continue
                     if value in (1, 2):
-                        changed = on_key(state, code, bool(shifts), value == 2) or changed
+                        changed = on_key(state, code, bool(shifts), value == 2, bool(ctrls)) or changed
             if changed and not state["quit"]:
                 present(info, render(state))
         return 0
@@ -1613,6 +1849,11 @@ def run_device(state):
                 pass
             close_framebuffer(info)
         close_keyboard(kb)
+
+
+def _demo_status(state):
+    state["battery"] = {"percent": 76, "charging": True}
+    state["wifi"] = {"connected": True, "bars": 3, "percent": 62}
 
 
 def _shot_state(name):
@@ -1631,10 +1872,12 @@ def _shot_state(name):
 
 def dump_screenshots(directory, state):
     os.makedirs(directory, exist_ok=True)
+    _demo_status(state)
     picker = render(state)
     write_png(os.path.join(directory, "picker.png"), picker)
     label = state["bots"][0]["name"] if state["bots"] else "Assistant"
     chat_state, bot = _shot_state(label)
+    _demo_status(chat_state)
     chat = ensure_chat(chat_state, bot)
     chat["messages"] = [
         {"role": "me", "text": "Hello", "id": "1"},
@@ -1651,7 +1894,17 @@ def dump_screenshots(directory, state):
     waiting["messages"] = [{"role": "me", "text": "Hello", "id": "1"}]
     waiting["pending"] = ["1"]
     waiting["input"] = ""
+    _demo_status(waiting_state)
     write_png(os.path.join(directory, "waiting.png"), render(waiting_state))
+
+    clear_state, clear_bot = _shot_state(label)
+    _demo_status(clear_state)
+    clearing = ensure_chat(clear_state, clear_bot)
+    clearing["messages"] = list(chat["messages"])
+    clearing["pending"] = []
+    clearing["input"] = ""
+    clearing["confirm_clear"] = True
+    write_png(os.path.join(directory, "clear.png"), render(clear_state))
     return picker
 
 
@@ -1668,7 +1921,7 @@ def _status(url, data=None, method="GET"):
 def _assert_store():
     root = os.path.dirname(HERE)
     manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
-    assert manifest["version"] == "0.3.1-1"
+    assert manifest["version"] == "0.3.2-1"
     store = manifest["store"]
     assert len(store["summary"].strip()) <= 80
     assert store["license"] == "MIT"
@@ -1908,6 +2161,7 @@ def _test_ui_and_network(bots, tmp):
     _test_reply_server()
     _test_webhook(tmp)
     _test_idle(tmp)
+    _test_status_and_clear(tmp)
 
 
 def _type(state, text, shift=False):
@@ -2443,6 +2697,123 @@ def _test_idle(tmp):
             80,
         )
     )
+
+
+def _test_status_and_clear(tmp):
+    root = os.path.join(tmp, "power")
+    gauge = os.path.join(root, "bq27220-0")
+    usb = os.path.join(root, "usb")
+    other = os.path.join(root, "other-battery")
+    os.makedirs(gauge)
+    os.makedirs(usb)
+    os.makedirs(other)
+    for directory, kind, capacity, status in (
+        (gauge, "Battery", "76", "Charging"),
+        (usb, "USB", "10", "Charging"),
+        (other, "Battery", "12", "Discharging"),
+    ):
+        with open(os.path.join(directory, "type"), "w", encoding="utf-8") as fh:
+            fh.write(kind + "\n")
+        with open(os.path.join(directory, "capacity"), "w", encoding="utf-8") as fh:
+            fh.write(capacity + "\n")
+        with open(os.path.join(directory, "status"), "w", encoding="utf-8") as fh:
+            fh.write(status + "\n")
+    assert read_battery(root) == {"percent": 76, "charging": True}
+    with open(os.path.join(gauge, "status"), "w", encoding="utf-8") as fh:
+        fh.write("Discharging\n")
+    assert read_battery(root) == {"percent": 76, "charging": False}
+    with open(os.path.join(gauge, "status"), "w", encoding="utf-8") as fh:
+        fh.write("Full\n")
+    assert read_battery(root)["charging"] is False
+    with open(os.path.join(gauge, "capacity"), "w", encoding="utf-8") as fh:
+        fh.write("nope\n")
+    assert read_battery(root) == {"percent": 12, "charging": False}
+    assert read_battery(os.path.join(tmp, "missing-power")) is None
+    assert parse_battery(None, "Charging") is None
+    assert parse_battery("101", "Charging") is None
+
+    strong = (
+        "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n"
+        " face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n"
+        " wlan0: 0000   70.  -40.  -256        0      0      0      0      0        0\n"
+    )
+    high = parse_wireless(strong)
+    assert high["connected"] is True and high["bars"] == 4 and high["percent"] == 100
+    weak = parse_wireless("wlan0: 0000   20.  -70.  -256 0 0 0 0 0 0\n")
+    assert weak["connected"] is True and weak["bars"] == 1
+    assert parse_wireless("wlan0: 0000    0.    0.  -256 0 0 0 0 0 0\n")["connected"] is False
+    assert parse_wireless("Inter-| sta-|\n face | tus |\n")["connected"] is False
+    wireless = os.path.join(tmp, "wireless")
+    with open(wireless, "w", encoding="utf-8") as fh:
+        fh.write(strong)
+    assert read_wifi(wireless)["bars"] == 4
+    assert read_wifi(os.path.join(tmp, "no-wireless")) is None
+
+    bots = [{"id": "chief-of-staff", "name": "Chief of staff", "webhook": "https://example.invalid/hook"}]
+    state = new_state(bots)
+    state["screen"] = "chat"
+    state["assume_key"] = True
+    state["reply_url"] = "http://device.example.ts.net:47615/reply"
+    state["history_dir"] = os.path.join(tmp, "clear-history")
+    state["battery"] = {"percent": 76, "charging": True}
+    state["wifi"] = {"connected": True, "bars": 3, "percent": 62}
+    _type(state, "Hi")
+    chat = state["chats"]["chief-of-staff"]
+    chat["messages"] = [
+        {"role": "me", "text": "hello", "id": "msg-keep"},
+        {"role": "bot", "text": "there", "in_reply_to": "msg-keep"},
+    ]
+    chat["pending"] = ["msg-keep"]
+    conv = chat["conversation_id"]
+    save_history(state, "chief-of-staff", chat["messages"])
+    plain = render(new_state(bots))
+    marked = render(state)
+    assert plain.buf != marked.buf
+    assert on_key(state, KEY_L)
+    assert chat["input"].endswith("l")
+    assert not chat.get("confirm_clear")
+    assert on_key(state, KEY_L, ctrl=True)
+    assert chat["confirm_clear"] is True
+    assert chat["messages"]
+    assert "clear?" in CLEAR_HINT
+    assert on_key(state, KEY_ESC)
+    assert not chat["confirm_clear"]
+    assert state["screen"] == "chat"
+    assert on_key(state, KEY_L, ctrl=True)
+    assert on_key(state, KEY_L, ctrl=True)
+    assert chat["messages"] == []
+    assert chat["pending"] == ["msg-keep"]
+    assert chat["conversation_id"] == conv
+    assert not chat["confirm_clear"]
+    saved = json.load(open(os.path.join(state["history_dir"], "chief-of-staff.json"), encoding="utf-8"))
+    assert saved == []
+    chat["messages"] = [{"role": "me", "text": "again", "id": "msg-2"}]
+    chat["pending"] = ["msg-2"]
+    save_history(state, "chief-of-staff", chat["messages"])
+    assert on_key(state, KEY_L, ctrl=True)
+    assert not on_key(state, KEY_ENTER, repeat=True)
+    assert chat["confirm_clear"] is True
+    assert on_key(state, KEY_ENTER)
+    assert chat["messages"] == []
+    assert chat["pending"] == ["msg-2"]
+    state["inbox"].put(("reply", conv, "msg-2", "still here"))
+    assert drain_inbox(state)
+    assert chat["messages"][-1]["text"] == "still here"
+    assert chat["pending"] == []
+    saved = json.load(open(os.path.join(state["history_dir"], "chief-of-staff.json"), encoding="utf-8"))
+    assert saved[-1]["text"] == "still here"
+    with open(os.path.join(gauge, "capacity"), "w", encoding="utf-8") as fh:
+        fh.write("76\n")
+    with open(os.path.join(gauge, "status"), "w", encoding="utf-8") as fh:
+        fh.write("Charging\n")
+    state["status_at"] = 0
+    assert poll_status(state, STATUS_REFRESH_SEC - 1, root, wireless) is False
+    state["battery"] = {"percent": 1, "charging": False}
+    state["wifi"] = None
+    state["status_at"] = None
+    assert poll_status(state, 0, root, wireless) is True
+    assert state["battery"] == {"percent": 76, "charging": True}
+    assert state["wifi"]["bars"] == 4
 
 
 def _pixel(surf, x, y):

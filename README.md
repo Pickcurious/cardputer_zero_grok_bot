@@ -21,13 +21,13 @@ The package depends only on `python3`. Install Tailscale yourself. It draws on t
 `USER` is the username from the first-boot wizard.
 
 ```bash
-scp dist/grok-bots_0.3.1-1_arm64.deb USER@DEVICE:/tmp/
+scp dist/grok-bots_0.3.2-1_arm64.deb USER@DEVICE:/tmp/
 ssh USER@DEVICE
-sudo apt install /tmp/grok-bots_0.3.1-1_arm64.deb
+sudo apt install /tmp/grok-bots_0.3.2-1_arm64.deb
 systemctl --user restart APPLaunch
 ```
 
-From the directory that contains the file, `sudo apt install ./grok-bots_0.3.1-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
+From the directory that contains the file, `sudo apt install ./grok-bots_0.3.2-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
 
 The install adds each user under `/home` to the `video` and `input` groups. That applies on the next login. If the screen stays black or keys do nothing, reboot once, then open the app again.
 
@@ -99,7 +99,7 @@ The device sends `Authorization: Bearer` with the key from `~/.config/grok-bots/
 
 ## Keys
 
-On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. **Sym** is the symbol layer. A short **ESC** goes back one screen. Hold **ESC** to leave the app.
+On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen. Hold **ESC** to leave the app.
 
 ## Build
 
@@ -110,7 +110,7 @@ sudo apt install python3 dpkg-dev
 ./packaging/build-deb.sh
 ```
 
-The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.1-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
+The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.2-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
 
 ## Uninstall
 
