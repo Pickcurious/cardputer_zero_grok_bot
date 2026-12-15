@@ -63,6 +63,7 @@ KEY_RIGHT = 106
 KEY_DOWN = 108
 KEY_PAGEDOWN = 109
 KEY_DELETE = 111
+KEY_TAB = 15
 
 SHIFT_KEYS = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}
 CTRL_KEYS = {KEY_LEFTCTRL, KEY_RIGHTCTRL}
@@ -102,12 +103,47 @@ MAX_INPUT = 400
 MAX_TEXT = 4000
 MAX_MEMORY = 200
 MAX_DISK = 50
-CHAT_HINT = "OK send   Fn+F/X scroll   Ctrl+L clear   ESC"
+CHAT_HINT = "OK send  Tab talk  Fn+F/X scroll  Ctrl+L  ESC"
 CLEAR_HINT = "clear? OK confirm   ESC cancel"
 # BQ27220 gauge. APPLaunch reads these in cp0_lvgl_bq27220.cpp.
 POWER_SUPPLY_ROOT = "/sys/class/power_supply"
 WIRELESS_PATH = "/proc/net/wireless"
 STATUS_REFRESH_SEC = 15
+VOICE_RECORDING = "Recording"
+VOICE_WORKING = "Transcribing"
+VOICE_NO_MIC = "No microphone"
+VOICE_NO_MODEL = "No speech model"
+VOICE_NO_ENGINE = "No speech engine"
+VOICE_NO_RECORDER = "No recorder"
+VOICE_NONE = "Heard nothing"
+VOICE_FAIL = "Voice failed"
+VOICE_UNAVAILABLE = "Mic not available"
+VOICE_FULL = "Input full"
+VOICE_MEMORY = "Not enough memory"
+VOICE_SLOW = "Low RAM, first load slow"
+MAX_VOICE_SEC = 15
+# Under 32 MB of real RAM, or under 350 MB of RAM plus swap, voice is refused.
+# Under 300 MB of real RAM is a warning: swap can still hold the model.
+VOICE_RAM_FLOOR_KB = 32 * 1024
+VOICE_RAM_WARN_KB = 300 * 1024
+VOICE_MIN_TOTAL_KB = 350 * 1024
+_MISSING = object()
+VOICE_NOTES = (
+    CHAT_HINT,
+    CLEAR_HINT,
+    VOICE_RECORDING,
+    VOICE_WORKING,
+    VOICE_NO_MIC,
+    VOICE_NO_MODEL,
+    VOICE_NO_ENGINE,
+    VOICE_NO_RECORDER,
+    VOICE_NONE,
+    VOICE_FAIL,
+    VOICE_UNAVAILABLE,
+    VOICE_FULL,
+    VOICE_MEMORY,
+    VOICE_SLOW,
+)
 
 PREV_KEYS = {KEY_UP, KEY_F, KEY_LEFT, KEY_Z}
 NEXT_KEYS = {KEY_DOWN, KEY_X, KEY_RIGHT, KEY_C}
@@ -606,7 +642,7 @@ def draw_chat(surf, state):
     if chat.get("confirm_clear"):
         hint = CLEAR_HINT
     else:
-        hint = state.get("server_error") or CHAT_HINT
+        hint = state.get("voice_status") or state.get("server_error") or CHAT_HINT
     draw_footer(surf, hint)
 
 
@@ -639,10 +675,497 @@ def clear_chat(state, bot):
     return True
 
 
+
+def voice_model_dir():
+    override = os.environ.get("GROK_BOTS_VOSK_MODEL")
+    if override:
+        return override
+    return os.path.join(config_home(), "vosk-model")
+
+
+def is_vosk_model(path):
+    return bool(path) and os.path.isfile(os.path.join(path, "conf", "model.conf"))
+
+
+def resolve_model_dir(path):
+    if is_vosk_model(path):
+        return path
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        child = os.path.join(path, name)
+        if is_vosk_model(child):
+            found.append(child)
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
+def parse_alsa_cards(cards_text):
+    found = []
+    for line in str(cards_text).splitlines():
+        stripped = line.strip()
+        if "[" not in stripped or "]" not in stripped:
+            continue
+        num_text, rest = stripped.split("[", 1)
+        num_text = num_text.strip()
+        if not num_text.isdigit():
+            continue
+        card_id = rest.split("]", 1)[0].strip()
+        if card_id:
+            found.append((int(num_text), card_id))
+    return found
+
+
+def parse_capture_cards(pcm_text):
+    nums = []
+    for line in str(pcm_text).splitlines():
+        stripped = line.strip()
+        if ":" not in stripped:
+            continue
+        head = stripped.split(":", 1)[0].strip()
+        if "-" not in head:
+            continue
+        card_text = head.split("-", 1)[0]
+        if not card_text.isdigit() or "capture" not in stripped:
+            continue
+        tail = stripped.split("capture", 1)[1].strip()
+        digits = ""
+        for ch in tail:
+            if ch.isdigit():
+                digits += ch
+            elif digits:
+                break
+        if digits and int(digits) > 0:
+            nums.append(int(card_text))
+    return nums
+
+
+def choose_capture_card(cards, capture_nums):
+    capture = set(capture_nums)
+    ranked = [(num, card_id) for num, card_id in cards if num in capture]
+    if not ranked:
+        return None
+    for _num, card_id in ranked:
+        if "ES8389" in card_id.upper():
+            return card_id
+    return ranked[0][1]
+
+
+def alsa_plug(card_id):
+    return "plughw:CARD={},DEV=0".format(card_id)
+
+
+def capture_device(cards_path="/proc/asound/cards", pcm_path="/proc/asound/pcm"):
+    try:
+        with open(cards_path, encoding="utf-8", errors="replace") as fh:
+            cards = fh.read()
+        with open(pcm_path, encoding="utf-8", errors="replace") as fh:
+            pcm = fh.read()
+    except OSError:
+        return None
+    card_id = choose_capture_card(parse_alsa_cards(cards), parse_capture_cards(pcm))
+    if not card_id:
+        return None
+    return alsa_plug(card_id)
+
+
+def meminfo_kb(text, label):
+    prefix = label if str(label).endswith(":") else str(label) + ":"
+    for line in str(text).splitlines():
+        if not line.startswith(prefix):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            return int(parts[1])
+    return None
+
+
+def mem_available_kb(text):
+    return meminfo_kb(text, "MemAvailable:")
+
+
+def _memory_text(text):
+    if text is not None:
+        return text
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def memory_budget(text=None):
+    """'refuse', 'slow', or 'ok'. Missing meminfo does not block voice."""
+    raw = _memory_text(text)
+    if raw is None:
+        return "ok"
+    avail = meminfo_kb(raw, "MemAvailable:")
+    if avail is None:
+        return "ok"
+    swap = meminfo_kb(raw, "SwapFree:")
+    if swap is None:
+        swap = 0
+    if avail < VOICE_RAM_FLOOR_KB or avail + swap < VOICE_MIN_TOTAL_KB:
+        return "refuse"
+    if avail < VOICE_RAM_WARN_KB:
+        return "slow"
+    return "ok"
+
+
+def memory_too_low(text=None):
+    return memory_budget(text) == "refuse"
+
+
+def memory_slow(text=None):
+    return memory_budget(text) == "slow"
+
+
+def venv_site_packages(root=None):
+    """site-packages for the optional voice venv. One Python version lives there."""
+    if root is None:
+        root = os.path.join(
+            os.path.expanduser("~"), ".local", "share", "grok-bots", "venv", "lib"
+        )
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        if not name.startswith("python"):
+            continue
+        site = os.path.join(root, name, "site-packages")
+        if os.path.isdir(site):
+            found.append(site)
+    if not found:
+        return None
+    return sorted(found)[0]
+
+
+def vosk_module():
+    import importlib
+
+    site = venv_site_packages()
+    if site and site not in sys.path:
+        sys.path.insert(0, site)
+    try:
+        return importlib.import_module("vosk")
+    except ImportError:
+        return None
+
+
+def explain_voice(device=_MISSING, model=_MISSING, engine=_MISSING, meminfo=_MISSING):
+    if device is _MISSING:
+        device = capture_device()
+    if not device:
+        return VOICE_NO_MIC
+    if model is _MISSING:
+        model = resolve_model_dir(voice_model_dir())
+    if not model:
+        return VOICE_NO_MODEL
+    if engine is _MISSING:
+        engine = vosk_module()
+    if engine is None:
+        return VOICE_NO_ENGINE
+    if meminfo is _MISSING:
+        low = memory_too_low()
+    else:
+        low = memory_too_low(meminfo)
+    if low:
+        return VOICE_MEMORY
+    return None
+
+
+def arecord_argv(device, path, seconds=MAX_VOICE_SEC):
+    return [
+        "arecord", "-q", "-D", device,
+        "-f", "S16_LE", "-r", "16000", "-c", "1",
+        "-t", "wav", "-d", str(int(seconds)),
+        path,
+    ]
+
+
+def apply_voice_text(chat, text):
+    words = " ".join(str(text).split())
+    if not words:
+        return "empty"
+    current = chat.get("input") or ""
+    joined = current + " " if current and not current.endswith(" ") else current
+    room = MAX_INPUT - len(joined)
+    if room <= 0:
+        return "full"
+    chat["input"] = joined + words[:room]
+    if len(words) > room:
+        return "trimmed"
+    return "ok"
+
+
+_VOSK_MODELS = {}
+
+
+def transcribe_wav(path, model_dir):
+    import wave
+
+    vosk = vosk_module()
+    if vosk is None:
+        raise RuntimeError("no speech engine")
+    try:
+        vosk.SetLogLevel(-1)
+    except Exception:
+        pass
+    key = os.path.abspath(model_dir)
+    model = _VOSK_MODELS.get(key)
+    if model is None:
+        model = vosk.Model(key)
+        _VOSK_MODELS[key] = model
+    rec = vosk.KaldiRecognizer(model, 16000)
+    with wave.open(path, "rb") as wf:
+        if wf.getframerate() != 16000 or wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            raise RuntimeError("wav must be 16 kHz mono s16")
+        while True:
+            data = wf.readframes(4000)
+            if not data:
+                break
+            rec.AcceptWaveform(data)
+        raw = rec.FinalResult()
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        parsed = {}
+    text = parsed.get("text") if isinstance(parsed, dict) else ""
+    return text if isinstance(text, str) else ""
+
+
+def _wav_size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _stop_proc(proc):
+    import signal
+
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGINT)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            return
+
+
+def _record_once(state, device, path, stop):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    try:
+        proc = subprocess.Popen(
+            arecord_argv(device, path),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        return "norecorder"
+    state["voice_proc"] = proc
+    try:
+        while proc.poll() is None and not stop.is_set():
+            stop.wait(0.1)
+        _stop_proc(proc)
+    finally:
+        state["voice_proc"] = None
+    if _wav_size(path) > 44:
+        return "ok"
+    return "empty"
+
+
+def default_voice_runner(state, bot, stop):
+    import tempfile
+
+    cancel = state.get("voice_cancel")
+    model = resolve_model_dir(voice_model_dir())
+    device = capture_device()
+    if not device:
+        state["inbox"].put(("voice_error", VOICE_NO_MIC))
+        return
+    if not model:
+        state["inbox"].put(("voice_error", VOICE_NO_MODEL))
+        return
+    if vosk_module() is None:
+        state["inbox"].put(("voice_error", VOICE_NO_ENGINE))
+        return
+    fd, path = tempfile.mkstemp(prefix="grok-voice-", suffix=".wav")
+    os.close(fd)
+    try:
+        if cancel is not None and cancel.is_set():
+            return
+        devices = ["default"]
+        if device not in devices:
+            devices.append(device)
+        recorded = "empty"
+        for item in devices:
+            if cancel is not None and cancel.is_set():
+                break
+            recorded = _record_once(state, item, path, stop)
+            if recorded == "ok" or recorded == "norecorder":
+                break
+            if stop.is_set():
+                break
+        if cancel is not None and cancel.is_set():
+            return
+        if recorded == "norecorder":
+            state["inbox"].put(("voice_error", VOICE_NO_RECORDER))
+            return
+        if recorded != "ok":
+            note = VOICE_NONE if stop.is_set() else VOICE_UNAVAILABLE
+            state["inbox"].put(("voice_error", note))
+            return
+        try:
+            text = transcribe_wav(path, model)
+        except Exception:
+            if cancel is None or not cancel.is_set():
+                state["inbox"].put(("voice_error", VOICE_FAIL))
+            return
+        if cancel is not None and cancel.is_set():
+            return
+        text = " ".join(text.split())
+        if not text:
+            state["inbox"].put(("voice_error", VOICE_NONE))
+        else:
+            state["inbox"].put(("voice", safe_id(bot), text))
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _voice_guard(runner, state, bot, stop):
+    try:
+        runner(state, bot, stop)
+    except Exception:
+        cancel = state.get("voice_cancel")
+        if cancel is None or not cancel.is_set():
+            state["inbox"].put(("voice_error", VOICE_FAIL))
+    finally:
+        if state.get("voice_job") is threading.current_thread():
+            state["voice_job"] = None
+            state["voice_stop"] = None
+
+
+def voice_press(state):
+    if state.get("voice_job") is not None:
+        return False
+    bots = state.get("bots") or []
+    index = state.get("index") or 0
+    if not bots or index < 0 or index >= len(bots):
+        return False
+    bot = bots[index]
+    if chat_notice(state, bot):
+        return False
+    check = state.get("voice_check")
+    reason = check() if check is not None else explain_voice()
+    if reason:
+        state["voice_status"] = reason
+        return True
+    ensure_chat(state, bot)
+    stop = threading.Event()
+    cancel = threading.Event()
+    state["voice_stop"] = stop
+    state["voice_cancel"] = cancel
+    state["voice_slow"] = False if check is not None else memory_slow()
+    state["voice_status"] = VOICE_RECORDING
+    runner = state.get("voice_runner") or default_voice_runner
+    thread = threading.Thread(
+        target=_voice_guard,
+        args=(runner, state, bot, stop),
+        name="grok-voice",
+        daemon=True,
+    )
+    state["voice_job"] = thread
+    thread.start()
+    return True
+
+
+def voice_release(state):
+    stop = state.get("voice_stop")
+    job = state.get("voice_job")
+    if stop is None or job is None:
+        return False
+    stop.set()
+    state["voice_status"] = VOICE_WORKING
+    return True
+
+
+def shutdown_voice(state):
+    cancel = state.get("voice_cancel")
+    if cancel is not None:
+        cancel.set()
+    stop = state.get("voice_stop")
+    if stop is not None:
+        stop.set()
+    proc = state.get("voice_proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    if state.get("voice_status") in (VOICE_RECORDING, VOICE_WORKING):
+        state["voice_status"] = None
+
+
+def on_voice_event(state, value):
+    if state.get("screen") != "chat":
+        return False
+    bots = state.get("bots") or []
+    index = state.get("index") or 0
+    if bots and 0 <= index < len(bots):
+        chat = state.get("chats", {}).get(safe_id(bots[index]))
+        if chat and chat.get("confirm_clear"):
+            return False
+    if value == 2:
+        return False
+    if value == 1:
+        return voice_press(state)
+    if value == 0:
+        return voice_release(state)
+    return False
+
+
+def _clear_voice_note(state):
+    status = state.get("voice_status")
+    if status and status not in (VOICE_RECORDING, VOICE_WORKING):
+        state["voice_status"] = None
+        return True
+    return False
+
+
 def on_chat_key(state, code, shift, repeat, ctrl=False):
     bot = state["bots"][state["index"]]
     if chat_notice(state, bot):
         return False
+    if state.get("voice_job") is not None:
+        return False
+    cleared = _clear_voice_note(state)
     chat = ensure_chat(state, bot)
     if chat.get("confirm_clear"):
         if repeat:
@@ -657,22 +1180,22 @@ def on_chat_key(state, code, shift, repeat, ctrl=False):
         return True
     if code in SCROLL_OLDER:
         step = visible_chat_rows() if code == KEY_PAGEUP else 1
-        return nudge_scroll(chat, step)
+        return nudge_scroll(chat, step) or cleared
     if code in SCROLL_NEWER:
         step = visible_chat_rows() if code == KEY_PAGEDOWN else 1
-        return nudge_scroll(chat, -step)
+        return nudge_scroll(chat, -step) or cleared
     if code in CONFIRM_KEYS:
         if repeat:
-            return False
-        return send_chat(state, bot, sync=bool(state.get("sync_send")))
+            return cleared
+        return send_chat(state, bot, sync=bool(state.get("sync_send"))) or cleared
     if code in DELETE_KEYS:
         if not chat["input"]:
-            return False
+            return cleared
         chat["input"] = chat["input"][:-1]
         return True
     ch = key_char(code, shift)
     if not ch or len(chat["input"]) >= MAX_INPUT:
-        return False
+        return cleared
     chat["input"] += ch
     return True
 
@@ -1044,6 +1567,20 @@ def drain_inbox(state):
             apply_reply(state, item[1], item[2], item[3])
         elif item[0] == "error":
             apply_error(state, item[1], item[2], item[3])
+        elif item[0] == "voice":
+            chat = state["chats"].get(item[1])
+            if chat is None:
+                state["voice_status"] = None
+            else:
+                placed = apply_voice_text(chat, item[2])
+                if placed == "full":
+                    state["voice_status"] = VOICE_FULL
+                elif state.get("voice_slow"):
+                    state["voice_status"] = VOICE_SLOW
+                else:
+                    state["voice_status"] = None
+        elif item[0] == "voice_error":
+            state["voice_status"] = item[1]
     return changed
 
 
@@ -1709,6 +2246,8 @@ ESC_HOLD_SEC = 0.7
 
 
 def apply_esc(state, held):
+    if state.get("screen") == "chat":
+        shutdown_voice(state)
     if held >= ESC_HOLD_SEC:
         state["quit"] = True
         return True
@@ -1833,12 +2372,19 @@ def run_device(state):
                         elif value == 2 and esc_down is not None and when - esc_down >= ESC_HOLD_SEC:
                             state["quit"] = True
                         continue
+                    if code == KEY_TAB:
+                        changed = on_voice_event(state, value) or changed
+                        continue
                     if value in (1, 2):
                         changed = on_key(state, code, bool(shifts), value == 2, bool(ctrls)) or changed
             if changed and not state["quit"]:
                 present(info, render(state))
         return 0
     finally:
+        shutdown_voice(state)
+        job = state.get("voice_job")
+        if job is not None:
+            job.join(timeout=1)
         if holder[0] is not None:
             holder[0].restore()
         stop_server(server)
@@ -1921,7 +2467,7 @@ def _status(url, data=None, method="GET"):
 def _assert_store():
     root = os.path.dirname(HERE)
     manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
-    assert manifest["version"] == "0.3.2-1"
+    assert manifest["version"] == "0.3.3-2"
     store = manifest["store"]
     assert len(store["summary"].strip()) <= 80
     assert store["license"] == "MIT"
@@ -1940,8 +2486,11 @@ def _assert_store():
         "additional_hardware", "background_service", "external_display",
     }
     assert perms["network"] is True
+    assert perms["microphone"] is True
     assert perms["background_service"] is False
-    assert all(value is False for key, value in perms.items() if key != "network")
+    assert all(
+        value is False for key, value in perms.items() if key not in ("network", "microphone")
+    )
 
 
 def _assert_public_tree():
@@ -1996,6 +2545,7 @@ def self_test():
         "json", "os", "struct", "sys", "zlib", "font", "fcntl", "mmap",
         "select", "signal", "time", "ast", "tempfile", "queue", "threading",
         "uuid", "urllib", "http", "ipaddress", "socket", "subprocess", "io",
+        "importlib", "wave",
     }
     extra = set(modules) - allowed
     assert not extra, extra
@@ -2156,12 +2706,205 @@ def _test_ui_and_network(bots, tmp):
     assert open(os.path.join(shots, "picker.png"), "rb").read() != open(os.path.join(shots, "chat.png"), "rb").read()
 
     _test_typing(bots)
+    _test_voice(bots)
     _test_history_cap()
     _test_bind_and_source()
     _test_reply_server()
     _test_webhook(tmp)
     _test_idle(tmp)
     _test_status_and_clear(tmp)
+
+
+def _voice_chat(bots):
+    bot = dict(bots[0])
+    bot["webhook"] = "https://example.invalid/hook"
+    state = new_state([bot])
+    state["assume_key"] = True
+    state["reply_url"] = "http://device.example.ts.net:47615/reply"
+    state["screen"] = "chat"
+    state["history_dir"] = None
+    state["sync_send"] = True
+    return state, bot
+
+
+def _test_voice(bots):
+    import tempfile
+    import time
+
+    for note in VOICE_NOTES:
+        assert text_width(note, font.SMALL) < SCREEN_W - 8, note
+    assert key_char(KEY_TAB, False) is None
+    assert KEY_TAB not in LETTERS
+
+    cards = (
+        " 0 [Headphones    ]: usb - Headset\n"
+        " 1 [ES8389Audio    ]: cardputerzero-a - ES8389-Audio\n"
+        "                      ES8389-Audio\n"
+    )
+    pcm = (
+        "00-00: Headset :  : playback 1 : capture 1\n"
+        "01-00: ES8389 HiFi ES8389 HiFi-0 :  : playback 1 : capture 1\n"
+        "01-01: ES8389 unused :  : playback 1 : capture 0\n"
+    )
+    assert parse_capture_cards(pcm) == [0, 1]
+    assert choose_capture_card(parse_alsa_cards(cards), parse_capture_cards(pcm)) == "ES8389Audio"
+    assert alsa_plug("ES8389Audio") == "plughw:CARD=ES8389Audio,DEV=0"
+    assert parse_capture_cards("00-00: silent : playback 1 : capture 0\n") == []
+    argv = arecord_argv("default", "/tmp/grok-voice.wav", 15)
+    assert argv == [
+        "arecord", "-q", "-D", "default",
+        "-f", "S16_LE", "-r", "16000", "-c", "1",
+        "-t", "wav", "-d", "15",
+        "/tmp/grok-voice.wav",
+    ]
+    assert capture_device("/no/such/cards", "/no/such/pcm") is None
+    with tempfile.TemporaryDirectory() as tmp:
+        assert venv_site_packages(os.path.join(tmp, "missing")) is None
+        site = os.path.join(tmp, "lib", "python3.13", "site-packages")
+        os.makedirs(site)
+        assert venv_site_packages(os.path.join(tmp, "lib")) == site
+
+    with tempfile.TemporaryDirectory() as tmp:
+        assert resolve_model_dir(tmp) is None
+        nested = os.path.join(tmp, "vosk-model-small-en-us-0.15", "conf")
+        os.makedirs(nested)
+        with open(os.path.join(nested, "model.conf"), "w", encoding="utf-8") as fh:
+            fh.write("beam=10\n")
+        found = resolve_model_dir(tmp)
+        assert found.endswith("vosk-model-small-en-us-0.15")
+        assert is_vosk_model(found)
+        assert resolve_model_dir(found) == found
+
+    plenty = "MemAvailable: 400000 kB\nSwapFree: 0 kB\n"
+    tight = "MemAvailable: 1000 kB\nSwapFree: 8000000 kB\n"
+    # CardputerZero test: about 107 MB free and several GB of swap.
+    patrick = "MemAvailable: 109568 kB\nSwapFree: 4613734 kB\n"
+    assert mem_available_kb(plenty) == 400000
+    assert meminfo_kb(patrick, "SwapFree:") == 4613734
+    assert memory_budget(plenty) == "ok"
+    assert not memory_too_low(plenty)
+    assert not memory_slow(plenty)
+    assert memory_budget(tight) == "refuse"
+    assert memory_too_low(tight)
+    assert memory_budget(patrick) == "slow"
+    assert not memory_too_low(patrick)
+    assert memory_slow(patrick)
+    assert memory_budget("MemAvailable: 100000 kB\n") == "refuse"
+    assert memory_budget("MemAvailable: 100000 kB\nSwapFree: 300000 kB\n") == "slow"
+    assert memory_budget("MemAvailable: 32768 kB\nSwapFree: 400000 kB\n") == "slow"
+    assert memory_budget("MemAvailable: 32767 kB\nSwapFree: 400000 kB\n") == "refuse"
+    assert memory_budget("nope\n") == "ok"
+    assert explain_voice(device=None, model="/m", engine=object(), meminfo=plenty) == VOICE_NO_MIC
+    assert explain_voice(device="default", model=None, engine=object(), meminfo=plenty) == VOICE_NO_MODEL
+    assert explain_voice(device="default", model="/m", engine=None, meminfo=plenty) == VOICE_NO_ENGINE
+    assert explain_voice(device="default", model="/m", engine=object(), meminfo=tight) == VOICE_MEMORY
+    assert explain_voice(device="default", model="/m", engine=object(), meminfo=patrick) is None
+    assert explain_voice(device="default", model="/m", engine=object(), meminfo=plenty) is None
+
+    blocked, _bot = _voice_chat(bots)
+    blocked["voice_check"] = lambda: None
+    blocked["bots"][0]["webhook"] = ""
+    assert on_voice_event(blocked, 1) is False
+    assert blocked.get("voice_job") is None
+    blocked["screen"] = "list"
+    blocked["bots"][0]["webhook"] = "https://example.invalid/hook"
+    assert on_voice_event(blocked, 1) is False
+
+    missing, _bot = _voice_chat(bots)
+    missing["voice_check"] = lambda: VOICE_NO_MIC
+    assert on_voice_event(missing, 1)
+    assert missing["voice_status"] == VOICE_NO_MIC
+    assert missing.get("voice_job") is None
+    assert on_voice_event(missing, 0) is False
+    assert on_voice_event(missing, 2) is False
+    noted = render(missing)
+    missing["voice_status"] = None
+    assert render(missing).buf != noted.buf
+    missing["voice_check"] = lambda: VOICE_NO_MODEL
+    assert on_voice_event(missing, 1)
+    assert missing["voice_status"] == VOICE_NO_MODEL
+    assert on_key(missing, KEY_F)
+    assert missing["chats"]["chief-of-staff"]["input"] == "f"
+    assert missing["voice_status"] is None
+    assert not on_key(missing, KEY_TAB)
+    assert missing["chats"]["chief-of-staff"]["input"] == "f"
+
+    state, bot = _voice_chat(bots)
+    ensure_chat(state, bot)["input"] = "Hi"
+
+    def heard(box, text):
+        def runner(current, item, stop):
+            assert current.get("voice_job") is not None
+            stop.wait(2)
+            if current["voice_cancel"].is_set():
+                return
+            box.append(text)
+            current["inbox"].put(("voice", safe_id(item), text))
+        return runner
+
+    heard_text = []
+    state["voice_check"] = lambda: None
+    state["voice_runner"] = heard(heard_text, "there")
+    assert on_voice_event(state, 1)
+    assert state["voice_status"] == VOICE_RECORDING
+    assert not on_key(state, KEY_X)
+    assert ensure_chat(state, bot)["input"] == "Hi"
+    job = state["voice_job"]
+    first = job
+    assert on_voice_event(state, 2) is False
+    assert state["voice_job"] is first
+    assert on_voice_event(state, 0)
+    assert state["voice_status"] == VOICE_WORKING
+    job.join(timeout=2)
+    assert not job.is_alive()
+    assert drain_inbox(state)
+    chat = state["chats"]["chief-of-staff"]
+    assert chat["input"] == "Hi there"
+    assert chat["messages"] == []
+    assert chat["pending"] == []
+    assert state["voice_status"] is None
+    assert heard_text == ["there"]
+    assert not on_key(state, KEY_ENTER, repeat=True)
+    assert chat["input"] == "Hi there"
+
+    chat["input"] = "x" * MAX_INPUT
+    state["inbox"].put(("voice", "chief-of-staff", "more"))
+    assert drain_inbox(state)
+    assert chat["input"] == "x" * MAX_INPUT
+    assert state["voice_status"] == VOICE_FULL
+    sample = {"input": ""}
+    assert apply_voice_text(sample, "  hello   there ") == "ok"
+    assert sample["input"] == "hello there"
+
+    cancelled, cancel_bot = _voice_chat(bots)
+    leaked = []
+    cancelled["voice_check"] = lambda: None
+    cancelled["voice_runner"] = heard(leaked, "nope")
+    assert on_voice_event(cancelled, 1)
+    cancel_job = cancelled["voice_job"]
+    assert apply_esc(cancelled, 0.1)
+    assert cancelled["screen"] == "list"
+    assert not cancelled["quit"]
+    cancel_job.join(timeout=2)
+    assert not drain_inbox(cancelled)
+    assert leaked == []
+    assert "chief-of-staff" not in cancelled["chats"] or cancelled["chats"]["chief-of-staff"]["input"] == ""
+
+    broken, _bot = _voice_chat(bots)
+
+    def explode(_current, _item, _stop):
+        raise RuntimeError("disk")
+
+    broken["voice_check"] = lambda: None
+    broken["voice_runner"] = explode
+    assert on_voice_event(broken, 1)
+    for _ in range(50):
+        if drain_inbox(broken):
+            break
+        time.sleep(0.01)
+    assert broken["voice_status"] == VOICE_FAIL
+    assert broken["chats"]["chief-of-staff"]["input"] == ""
+    assert broken["chats"]["chief-of-staff"]["messages"] == []
 
 
 def _type(state, text, shift=False):
