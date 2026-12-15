@@ -21,13 +21,13 @@ The package depends only on `python3`. Install Tailscale yourself. It draws on t
 `USER` is the username from the first-boot wizard.
 
 ```bash
-scp dist/grok-bots_0.3.0-1_arm64.deb USER@DEVICE:/tmp/
+scp dist/grok-bots_0.3.1-1_arm64.deb USER@DEVICE:/tmp/
 ssh USER@DEVICE
-sudo apt install /tmp/grok-bots_0.3.0-1_arm64.deb
+sudo apt install /tmp/grok-bots_0.3.1-1_arm64.deb
 systemctl --user restart APPLaunch
 ```
 
-From the directory that contains the file, `sudo apt install ./grok-bots_0.3.0-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
+From the directory that contains the file, `sudo apt install ./grok-bots_0.3.1-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
 
 The install adds each user under `/home` to the `video` and `input` groups. That applies on the next login. If the screen stays black or keys do nothing, reboot once, then open the app again.
 
@@ -56,6 +56,10 @@ cp /usr/share/APPLaunch/share/grok-bots/bots.json ~/.config/grok-bots/bots.json
 ```
 
 Put the bot's webhook URL in `webhook`. A bot with an empty webhook shows `no webhook: set it in ~/.config/grok-bots/bots.json`.
+
+With no key for 60 seconds the backlight dims, and after 120 seconds it turns off. A key wakes it, and that key is not typed. A bot reply wakes it too. `"idle": false` disables this. `idle_dim` and `idle_off` are seconds; `0` skips that step. Both default as above when the keys are omitted.
+
+Brightness is `/sys/class/backlight/backlight/brightness` (0–100 on CardputerZero). Leaving the app writes back the brightness it read at startup, including after a crash or SIGINT/SIGTERM. If that file is missing or not writable, the app blanks the framebuffer to black instead of changing the backlight.
 
 `id` is the key filename and the history filename. The bearer key is one line in `~/.config/grok-bots/keys/<bot-id>`:
 
@@ -106,7 +110,7 @@ sudo apt install python3 dpkg-dev
 ./packaging/build-deb.sh
 ```
 
-The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.0-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
+The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.1-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
 
 ## Uninstall
 

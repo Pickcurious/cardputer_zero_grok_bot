@@ -508,11 +508,12 @@ def load_config(path):
         bot["name"] = name.strip()
         bot["webhook"] = webhook
         bots.append(bot)
-    return bots, reply
+    dim, off = parse_idle(data)
+    return bots, reply, (dim, off)
 
 
 def load_bots(path):
-    bots, _reply = load_config(path)
+    bots, _reply, _idle = load_config(path)
     return bots
 
 
@@ -609,6 +610,8 @@ def new_state(bots, message=None):
         "assume_key": False,
         "sync_send": False,
         "server_error": None,
+        "idle_dim": IDLE_DIM_SEC,
+        "idle_off": IDLE_OFF_SEC,
     }
 
 
@@ -1150,6 +1153,256 @@ def blank_framebuffer(info):
     mm.write(b"\x00" * info["smem_len"])
 
 
+# PYG10_BL_PWM, exposed by the kernel backlight class. max_brightness is 100.
+BACKLIGHT_PATH = "/sys/class/backlight/backlight"
+IDLE_DIM_SEC = 60
+IDLE_OFF_SEC = 120
+PHASE_ON = "on"
+PHASE_DIM = "dim"
+PHASE_OFF = "off"
+
+
+def dim_level(saved):
+    if saved <= 1:
+        return saved
+    level = saved // 5
+    if level < 1:
+        level = 1
+    return level
+
+
+def _idle_seconds(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(name + " must be a number of seconds")
+    if value < 0:
+        raise ValueError(name + " must be >= 0")
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        raise ValueError(name + " must be a number of seconds")
+
+
+def parse_idle(data):
+    if "idle" in data and data["idle"] not in (True, False):
+        raise ValueError("idle must be true or false")
+    if data.get("idle") is False:
+        return 0, 0
+    dim = data["idle_dim"] if "idle_dim" in data else IDLE_DIM_SEC
+    off = data["idle_off"] if "idle_off" in data else IDLE_OFF_SEC
+    return _idle_seconds(dim, "idle_dim"), _idle_seconds(off, "idle_off")
+
+
+class Backlight:
+    def __init__(self, path):
+        self.path = path
+        self.saved = None
+        self.max_brightness = 100
+        self.ok = False
+
+    def _file(self, name):
+        return os.path.join(self.path, name)
+
+    def read_int(self, name):
+        with open(self._file(name), encoding="utf-8") as fh:
+            return int(fh.read().strip())
+
+    def write_brightness(self, value):
+        value = int(value)
+        if value < 0:
+            value = 0
+        if value > self.max_brightness:
+            value = self.max_brightness
+        fd = os.open(self._file("brightness"), os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, str(value).encode("ascii"))
+        finally:
+            os.close(fd)
+        return value
+
+    def open(self):
+        try:
+            try:
+                self.max_brightness = self.read_int("max_brightness")
+            except (OSError, ValueError):
+                self.max_brightness = 100
+            if self.max_brightness < 1:
+                self.max_brightness = 100
+            current = self.read_int("brightness")
+        except (OSError, ValueError):
+            return False
+        if current < 0:
+            current = 0
+        if current > self.max_brightness:
+            current = self.max_brightness
+        try:
+            self.write_brightness(current)
+        except OSError:
+            return False
+        self.saved = current
+        self.ok = True
+        return True
+
+    def apply(self, phase):
+        if not self.ok or self.saved is None:
+            return False
+        if phase == PHASE_OFF:
+            level = 0
+        elif phase == PHASE_DIM:
+            level = dim_level(self.saved)
+        else:
+            level = self.saved
+        try:
+            self.write_brightness(level)
+        except OSError:
+            self.ok = False
+            return False
+        return True
+
+    def restore(self):
+        if self.saved is None:
+            return
+        try:
+            self.write_brightness(self.saved)
+        except OSError:
+            self.ok = False
+
+
+class IdlePower:
+    """Dim the backlight, then turn it off. The key that wakes the screen is swallowed."""
+
+    def __init__(self, dim_after, off_after, backlight, blank, now):
+        self.dim_after = dim_after if dim_after and dim_after > 0 else 0
+        self.off_after = off_after if off_after and off_after > 0 else 0
+        if self.off_after and self.dim_after >= self.off_after:
+            self.dim_after = 0
+        self.backlight = backlight if backlight is not None and backlight.ok else None
+        self.blank = blank
+        self.phase = PHASE_ON
+        self.last = now
+        self.swallow = None
+        self.blanked = False
+        self.redraw = False
+        self.enabled = bool(self.dim_after or self.off_after)
+
+    def restore(self):
+        self.phase = PHASE_ON
+        self.swallow = None
+        self.blanked = False
+        self.redraw = False
+        if self.backlight is not None:
+            self.backlight.restore()
+
+    def _target(self, now):
+        if not self.enabled:
+            return PHASE_ON
+        idle_for = now - self.last
+        if self.off_after and idle_for >= self.off_after:
+            return PHASE_OFF
+        if self.dim_after and idle_for >= self.dim_after:
+            return PHASE_DIM
+        return PHASE_ON
+
+    def _enter(self, phase):
+        if phase == self.phase:
+            return
+        self.phase = phase
+        if self.backlight is not None:
+            if self.backlight.apply(phase):
+                return
+            self.backlight = None
+        if phase == PHASE_OFF and self.blank is not None:
+            self.blank()
+            self.blanked = True
+
+    def poll(self, now):
+        self._enter(self._target(now))
+
+    def wake(self, now):
+        """Reset the idle clock. Restore the screen when it was dim or off.
+
+        Returns True when the framebuffer was blanked and must be drawn again.
+        """
+        self.last = now
+        if not self.enabled or self.phase == PHASE_ON:
+            return False
+        redraw = self.blanked and self.backlight is None
+        self.phase = PHASE_ON
+        self.swallow = None
+        self.blanked = False
+        if self.backlight is not None and not self.backlight.apply(PHASE_ON):
+            self.backlight = None
+            redraw = True
+        self.redraw = redraw
+        return redraw
+
+    def on_key(self, code, value, now):
+        """Return True when this event must not reach the UI."""
+        if not self.enabled:
+            return False
+        if self.swallow is not None and code == self.swallow:
+            if value == 0:
+                self.swallow = None
+            self.last = now
+            return True
+        if self.phase != PHASE_ON:
+            self.wake(now)
+            if value != 0:
+                self.swallow = code
+            return True
+        self.last = now
+        return False
+
+    def consume_redraw(self):
+        flag = self.redraw
+        self.redraw = False
+        return flag
+
+    def timeout(self, now):
+        cap = 0.25
+        if not self.enabled or self.phase == PHASE_OFF:
+            return cap
+        idle_for = now - self.last
+        waits = []
+        if self.phase == PHASE_ON and self.dim_after:
+            waits.append(self.dim_after - idle_for)
+        if self.off_after:
+            waits.append(self.off_after - idle_for)
+        if not waits:
+            return cap
+        nxt = min(waits)
+        if nxt < 0:
+            return 0
+        if nxt > cap:
+            return cap
+        return nxt
+
+
+def handle_idle_key(idle, shifts, code, value, now):
+    if idle.on_key(code, value, now):
+        if code in SHIFT_KEYS and value == 0:
+            shifts.discard(code)
+        return True, idle.consume_redraw()
+    return False, False
+
+
+def request_stop(state, power):
+    if power is not None:
+        power.restore()
+    state["quit"] = True
+
+
+def open_backlight(path=None):
+    path = path or BACKLIGHT_PATH
+    light = Backlight(path)
+    if light.open():
+        return light
+    print(
+        "grok-bots: backlight {} is not writable; blanking the framebuffer when idle".format(path),
+        file=sys.stderr,
+    )
+    return None
+
+
 def _device_name(fd):
     import fcntl
 
@@ -1268,8 +1521,10 @@ def run_device(state):
     import signal
     import time
 
+    holder = [None]
+
     def stop(_signum, _frame):
-        state["quit"] = True
+        request_stop(state, holder[0])
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -1289,20 +1544,44 @@ def run_device(state):
             server = start_reply_server(state)
         except OSError:
             state["server_error"] = "port {} busy".format(REPLY_PORT)
+        dim_after = state.get("idle_dim") or 0
+        off_after = state.get("idle_off") or 0
+        backlight = open_backlight() if dim_after or off_after else None
+
+        def blank():
+            try:
+                blank_framebuffer(info)
+            except OSError:
+                pass
+
+        idle = IdlePower(dim_after, off_after, backlight, blank, time.monotonic())
+        holder[0] = idle
         present(info, render(state))
         pending = bytearray()
         esc_down = None
         shifts = set()
         while not state["quit"]:
+            now = time.monotonic()
             try:
-                ready, _, _ = select.select([kb["fd"]], [], [], 0.25)
+                ready, _, _ = select.select([kb["fd"]], [], [], idle.timeout(now))
             except InterruptedError:
                 continue
-            changed = drain_inbox(state)
+            if state["quit"]:
+                break
+            now = time.monotonic()
+            idle.poll(now)
+            changed = False
+            if drain_inbox(state):
+                idle.wake(now)
+                changed = True
             if ready:
                 for code, value, when in read_key_events(kb["fd"], pending):
                     if state["quit"]:
                         break
+                    swallowed, redraw = handle_idle_key(idle, shifts, code, value, now)
+                    if swallowed:
+                        changed = redraw or changed
+                        continue
                     if code in SHIFT_KEYS:
                         if value == 0:
                             shifts.discard(code)
@@ -1324,6 +1603,8 @@ def run_device(state):
                 present(info, render(state))
         return 0
     finally:
+        if holder[0] is not None:
+            holder[0].restore()
         stop_server(server)
         if info is not None:
             try:
@@ -1387,7 +1668,7 @@ def _status(url, data=None, method="GET"):
 def _assert_store():
     root = os.path.dirname(HERE)
     manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
-    assert manifest["version"] == "0.3.0-1"
+    assert manifest["version"] == "0.3.1-1"
     store = manifest["store"]
     assert len(store["summary"].strip()) <= 80
     assert store["license"] == "MIT"
@@ -1606,9 +1887,10 @@ def _test_ui_and_network(bots, tmp):
             "reply_url": "http://file.test/reply",
             "bots": [{"name": "N", "webhook": ""}],
         }, fh)
-    loaded, file_reply = load_config(cfg)
+    loaded, file_reply, idle = load_config(cfg)
     assert loaded[0]["name"] == "N"
     assert file_reply == "http://file.test/reply"
+    assert idle == (IDLE_DIM_SEC, IDLE_OFF_SEC)
 
     shots = os.path.join(tmp, "shots")
     dump_screenshots(shots, new_state(bots))
@@ -1625,6 +1907,7 @@ def _test_ui_and_network(bots, tmp):
     _test_bind_and_source()
     _test_reply_server()
     _test_webhook(tmp)
+    _test_idle(tmp)
 
 
 def _type(state, text, shift=False):
@@ -1917,6 +2200,251 @@ def _test_webhook(tmp):
         stop_server(catcher)
 
 
+def _brightness(path):
+    with open(path, encoding="utf-8") as fh:
+        return int(fh.read().strip())
+
+
+def _write_backlight(directory, current, maximum=100):
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "max_brightness"), "w", encoding="utf-8") as fh:
+        fh.write("{}\n".format(maximum))
+    bright = os.path.join(directory, "brightness")
+    with open(bright, "w", encoding="utf-8") as fh:
+        fh.write("{}\n".format(current))
+    return bright
+
+
+def _test_idle(tmp):
+    directory = os.path.join(tmp, "backlight")
+    bright = _write_backlight(directory, 80)
+    light = Backlight(directory)
+    assert light.open()
+    assert light.saved == 80
+    assert _brightness(bright) == 80
+
+    def blank_holder(buf):
+        def blank():
+            buf["blanked"] = True
+            buf["pixels"] = bytearray(8)
+
+        return blank
+
+    pixels = {"blanked": False, "pixels": bytearray(b"\xab" * 8)}
+    power = IdlePower(60, 120, light, blank_holder(pixels), 0)
+    assert power.timeout(0) == 0.25
+    power.poll(59)
+    assert power.phase == PHASE_ON
+    assert _brightness(bright) == 80
+    assert abs(power.timeout(59.9) - 0.1) < 0.001
+    power.poll(60)
+    assert power.phase == PHASE_DIM
+    assert _brightness(bright) == dim_level(80)
+    power.poll(119)
+    assert power.phase == PHASE_DIM
+    assert _brightness(bright) == 16
+    power.poll(120)
+    assert power.phase == PHASE_OFF
+    assert _brightness(bright) == 0
+    assert not pixels["blanked"]
+
+    shifts = set()
+    typed = []
+
+    def feed(code, value, now):
+        swallowed, redraw = handle_idle_key(power, shifts, code, value, now)
+        if not swallowed and value in (1, 2):
+            typed.append(code)
+        return swallowed, redraw
+
+    swallowed, redraw = feed(KEY_F, 1, 130)
+    assert swallowed and not redraw
+    assert power.phase == PHASE_ON
+    assert _brightness(bright) == 80
+    assert typed == []
+    swallowed, _redraw = feed(KEY_F, 2, 130.2)
+    assert swallowed
+    swallowed, _redraw = feed(KEY_F, 0, 130.4)
+    assert swallowed
+    assert power.swallow is None
+    swallowed, _redraw = feed(KEY_X, 1, 131)
+    assert not swallowed
+    assert typed == [KEY_X]
+
+    power.poll(131 + 120)
+    assert power.phase == PHASE_OFF
+    assert _brightness(bright) == 0
+    assert power.wake(260) is False
+    assert power.phase == PHASE_ON
+    assert _brightness(bright) == 80
+
+    power.poll(260 + 60)
+    assert power.phase == PHASE_DIM
+    assert _brightness(bright) == 16
+    try:
+        try:
+            raise RuntimeError("crash")
+        finally:
+            power.restore()
+    except RuntimeError:
+        pass
+    assert power.phase == PHASE_ON
+    assert _brightness(bright) == 80
+
+    power.poll(260 + 61)
+    assert power.phase == PHASE_DIM
+    assert _brightness(bright) == 16
+    stopped = {"quit": False}
+    request_stop(stopped, power)
+    assert stopped["quit"]
+    assert _brightness(bright) == 80
+
+    dim_only = IdlePower(60, 0, light, None, 0)
+    dim_only.poll(500)
+    assert dim_only.phase == PHASE_DIM
+    assert _brightness(bright) == 16
+    dim_only.restore()
+    off_only = IdlePower(0, 30, light, None, 0)
+    off_only.poll(29)
+    assert off_only.phase == PHASE_ON
+    assert _brightness(bright) == 80
+    off_only.poll(30)
+    assert off_only.phase == PHASE_OFF
+    assert _brightness(bright) == 0
+    off_only.restore()
+    assert dim_level(1) == 1
+    assert dim_level(4) == 1
+
+    shift_power = IdlePower(60, 120, light, None, 0)
+    shift_power.poll(120)
+    held = {KEY_LEFTSHIFT}
+    swallowed, _redraw = handle_idle_key(shift_power, held, KEY_LEFTSHIFT, 0, 121)
+    assert swallowed and KEY_LEFTSHIFT not in held
+    assert shift_power.phase == PHASE_ON
+    shift_power.poll(121 + 120)
+    held = set()
+    swallowed, _redraw = handle_idle_key(shift_power, held, KEY_LEFTSHIFT, 1, 250)
+    assert swallowed and KEY_LEFTSHIFT not in held
+    swallowed, _redraw = handle_idle_key(shift_power, held, KEY_LEFTSHIFT, 0, 251)
+    assert swallowed and KEY_LEFTSHIFT not in held
+    shift_power.restore()
+
+    bots = [{"id": "chief-of-staff", "name": "Chief of staff", "webhook": "https://example.invalid/hook"}]
+    chat_state = new_state(bots)
+    chat_state["screen"] = "chat"
+    chat_state["assume_key"] = True
+    chat_state["reply_url"] = "http://device.example.ts.net:47615/reply"
+    chat_state["history_dir"] = None
+    screen = IdlePower(chat_state["idle_dim"], chat_state["idle_off"], light, None, 0)
+    screen.poll(120)
+    assert _brightness(bright) == 0
+    wake_shifts = set()
+    swallowed, _redraw = handle_idle_key(screen, wake_shifts, KEY_F, 1, 121)
+    assert swallowed
+    assert "chief-of-staff" not in chat_state["chats"]
+    swallowed, _redraw = handle_idle_key(screen, wake_shifts, KEY_F, 0, 122)
+    assert swallowed
+    assert not handle_idle_key(screen, wake_shifts, KEY_F, 1, 123)[0]
+    assert on_key(chat_state, KEY_F)
+    assert chat_state["chats"]["chief-of-staff"]["input"] == "f"
+
+    screen.poll(123 + 120)
+    assert screen.phase == PHASE_OFF
+    chat = chat_state["chats"]["chief-of-staff"]
+    chat["conversation_id"] = "conv-idle"
+    chat["messages"] = [{"role": "me", "text": "hi", "id": "msg-idle"}]
+    chat["pending"] = ["msg-idle"]
+    chat_state["inbox"].put(("reply", "conv-idle", "msg-idle", "visible reply"))
+    assert drain_inbox(chat_state)
+    screen.wake(400)
+    assert screen.phase == PHASE_ON
+    assert _brightness(bright) == 80
+    assert chat["messages"][-1]["text"] == "visible reply"
+    assert chat["pending"] == []
+    screen.restore()
+
+    os.chmod(bright, 0o444)
+    blocked = Backlight(directory)
+    assert not blocked.open()
+    fb = MemoryTarget(8)
+    fb.buf[:] = b"\xab" * 8
+    info = {"mm": fb, "smem_len": 8}
+
+    def blank_fb():
+        blank_framebuffer(info)
+
+    dark = IdlePower(60, 120, blocked, blank_fb, 0)
+    dark.poll(60)
+    assert bytes(fb.buf) == b"\xab" * 8
+    dark.poll(120)
+    assert dark.phase == PHASE_OFF
+    assert bytes(fb.buf) == b"\x00" * 8
+    swallowed, redraw = handle_idle_key(dark, set(), KEY_F, 1, 121)
+    assert swallowed and redraw
+    assert dark.phase == PHASE_ON
+    fb.buf[:] = b"\xcd" * 8
+    swallowed, redraw = handle_idle_key(dark, set(), KEY_F, 0, 122)
+    assert swallowed and not redraw
+    swallowed, redraw = handle_idle_key(dark, set(), KEY_X, 1, 123)
+    assert not swallowed and not redraw
+    dark.restore()
+
+    fb.buf[:] = b"\x11" * 8
+    reply_dark = IdlePower(60, 120, blocked, blank_fb, 0)
+    reply_dark.poll(120)
+    assert bytes(fb.buf) == b"\x00" * 8
+    assert reply_dark.wake(130) is True
+    assert reply_dark.phase == PHASE_ON
+
+    assert open_backlight(directory) is None
+    disabled = IdlePower(0, 0, light, blank_fb, 0)
+    disabled.poll(1000)
+    assert disabled.phase == PHASE_ON
+    assert not disabled.on_key(KEY_F, 1, 1001)
+    assert _brightness(bright) == 80
+
+    cfg = os.path.join(tmp, "idle.json")
+    with open(cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "idle": False,
+            "idle_dim": 10,
+            "bots": [{"name": "N", "webhook": ""}],
+        }, fh)
+    _bots, _reply, idle = load_config(cfg)
+    assert idle == (0, 0)
+    with open(cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "idle_dim": 15,
+            "idle_off": 45,
+            "bots": [{"name": "N", "webhook": ""}],
+        }, fh)
+    _bots, _reply, idle = load_config(cfg)
+    assert idle == (15, 45)
+    with open(cfg, "w", encoding="utf-8") as fh:
+        json.dump({
+            "idle_dim": 0,
+            "idle_off": 0,
+            "bots": [{"name": "N", "webhook": ""}],
+        }, fh)
+    _bots, _reply, idle = load_config(cfg)
+    assert idle == (0, 0)
+    with open(cfg, "w", encoding="utf-8") as fh:
+        json.dump({"idle_dim": "soon", "bots": [{"name": "N", "webhook": ""}]}, fh)
+    try:
+        load_config(cfg)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("idle_dim must be numeric")
+
+    print(
+        "idle sim: dim={0} off=0 wake-swallowed next-typed restore={1} blank-wake redraw signal-restore reply-wake".format(
+            dim_level(80),
+            80,
+        )
+    )
+
+
 def _pixel(surf, x, y):
     i = (y * surf.w + x) * 3
     return (surf.buf[i], surf.buf[i + 1], surf.buf[i + 2])
@@ -1933,11 +2461,14 @@ def main(argv):
     message = None
     bots = []
     file_reply = None
+    idle = None
     try:
-        bots, file_reply = load_config(resolve_config())
+        bots, file_reply, idle = load_config(resolve_config())
     except (OSError, ValueError) as exc:
         message = str(exc)
     state = new_state(bots, message)
+    if idle is not None:
+        state["idle_dim"], state["idle_off"] = idle
 
     if "--dump-screenshots" in argv:
         directory = argv[argv.index("--dump-screenshots") + 1]
