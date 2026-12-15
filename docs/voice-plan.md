@@ -131,7 +131,7 @@ A Zero 2 W writeup, same SoC class, expects quantized tiny.en at about 3x to 8x 
 
 https://www.bigiron.cc/guides/offline-stt-and-tts-on-a-raspberry-pi-zero-2-w-what-fits-in-512mb
 
-300 MB for Vosk is already tight next to Raspberry Pi OS and the launcher. If `MemAvailable` is under 160 MB the app does not load the model. It shows `Not enough memory`. `MemoryError` is caught and shows `Voice failed`. A kernel OOM kill cannot be caught. That is the main risk of this choice, and it is still the one that fits.
+300 MB for Vosk is already tight next to Raspberry Pi OS and the launcher. The gate counts `MemAvailable` plus `SwapFree`. It refuses when real RAM is under 32 MB, or when RAM plus swap is under 350 MB, and the footer says `Not enough memory`. Under 300 MB of real RAM it warns that the first load will be slow and continues, including on a unit with about 107 MB free and several GB of swap. `MemoryError` is caught and shows `Voice failed`. A kernel OOM kill cannot be caught.
 
 ### A service
 
@@ -172,7 +172,7 @@ Do not add whisper.cpp, and do not add a cloud key, unless a later test on the d
 
 ### Install on the device
 
-The core deb does not contain the model. Version 0.3.3-1 ships `/usr/share/grok-bots/setup-voice.sh`. Run it as the device user, not root. It checks free memory and disk, creates `~/.local/share/grok-bots/venv`, installs the `vosk` package into that venv, and downloads `vosk-model-small-en-us-0.15` from alphacephei.com into `~/.config/grok-bots/vosk-model`. Debian's externally managed Python refuses a system-wide pip install, so the app launcher uses the venv interpreter when that file exists. The app also adds that venv's `site-packages` if it is started with system `python3`.
+The core deb does not contain the model. Version 0.3.3-2 ships `/usr/share/grok-bots/setup-voice.sh`. Run it as the device user, not root. It checks free memory and disk, creates `~/.local/share/grok-bots/venv`, installs the `vosk` package into that venv, and downloads `vosk-model-small-en-us-0.15` from alphacephei.com into `~/.config/grok-bots/vosk-model`. Debian's externally managed Python refuses a system-wide pip install, so the app launcher uses the venv interpreter when that file exists. The app also adds that venv's `site-packages` if it is started with system `python3`.
 
 `sudo` runs only when `unzip` or `python3-venv` is missing. Running the script again skips work that is already done.
 
@@ -187,11 +187,13 @@ https://alphacephei.com/vosk/install
 From the directory that contains the deb:
 
 ```bash
-sudo dpkg -i grok-bots_0.3.3-1_arm64.deb
+sudo dpkg -i grok-bots_0.3.3-2_arm64.deb
 /usr/share/grok-bots/setup-voice.sh
 ```
 
 Hold ESC until Grok Bots quits if it is already open. Open it from HOME, open a bot, and hold Tab. Release Tab. The words land in the input box. Edit them, then OK / Enter sends.
+
+A unit with about 107 MB `MemAvailable` and several GB of `SwapFree` gets a warning and the script continues. The same numbers let Tab start in the app. The footer `Low RAM, first load slow` appears after a transcript when real RAM is under 300 MB.
 
 The footer `No speech model` means `$HOME/.config/grok-bots/vosk-model` has no `conf/model.conf`. The footer `No speech engine` means `~/.local/share/grok-bots/venv` cannot import vosk. Run `/usr/share/grok-bots/setup-voice.sh` again, then reopen the app. `Mic not available` after install usually means the `audio` group is not active yet. Log out and back in.
 
@@ -206,7 +208,8 @@ The footer `No speech model` means `$HOME/.config/grok-bots/vosk-model` has no `
   - `No speech engine` when the venv cannot import `vosk`. Run `/usr/share/grok-bots/setup-voice.sh`.
   - `No recorder` when `arecord` is not installed
   - `Mic not available` when the device will not open
-  - `Not enough memory` when available RAM is under 160 MB
+  - `Not enough memory` when real RAM is under 32 MB, or RAM plus swap is under 350 MB
+  - `Low RAM, first load slow` after a transcript when real RAM is under 300 MB and swap covers the rest
   - `Heard nothing` for an empty result or a tap that was too short
   - `Voice failed` if transcription raises
   - `Recording` and `Transcribing` while the work is in flight

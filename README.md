@@ -21,24 +21,26 @@ The package depends only on `python3`. Install Tailscale yourself. It draws on t
 `USER` is the username from the first-boot wizard.
 
 ```bash
-scp dist/grok-bots_0.3.3-1_arm64.deb USER@DEVICE:/tmp/
+scp dist/grok-bots_0.3.3-2_arm64.deb USER@DEVICE:/tmp/
 ssh USER@DEVICE
-sudo apt install /tmp/grok-bots_0.3.3-1_arm64.deb
+sudo apt install /tmp/grok-bots_0.3.3-2_arm64.deb
 systemctl --user restart APPLaunch
 ```
 
-From the directory that contains the file, `sudo apt install ./grok-bots_0.3.3-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
+From the directory that contains the file, `sudo apt install ./grok-bots_0.3.3-2_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
 
 ## Device test
 
-Copy `grok-bots_0.3.3-1_arm64.deb` onto the CardputerZero, then, in the directory that contains the file:
+Copy `grok-bots_0.3.3-2_arm64.deb` onto the CardputerZero, then, in the directory that contains the file:
 
 ```bash
-sudo dpkg -i grok-bots_0.3.3-1_arm64.deb
+sudo dpkg -i grok-bots_0.3.3-2_arm64.deb
 /usr/share/grok-bots/setup-voice.sh
 ```
 
 Hold **ESC** until Grok Bots quits if it is already open. Open it again from HOME, open a bot, and hold **Tab**. Release Tab. The words land in the input box. Edit them, then **OK / Enter** sends.
+
+About 107 MB of free RAM with several GB of swap is enough. The script warns that the first load will be slow and continues. It stops only when real RAM is under 32 MB, or RAM plus swap is under 350 MB.
 
 The footer `No speech model` means the model directory is missing. The footer `No speech engine` means the venv at `~/.local/share/grok-bots/venv` cannot import vosk. Both mean: run `/usr/share/grok-bots/setup-voice.sh` again, then reopen the app. `Mic not available` after a fresh install usually means the `audio` group has not applied yet. Log out and back in, then open the app again.
 
@@ -123,7 +125,7 @@ sudo apt install python3 dpkg-dev
 ./packaging/build-deb.sh
 ```
 
-The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.3-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
+The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.3-2_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
 
 ## Uninstall
 

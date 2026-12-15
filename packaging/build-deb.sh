@@ -84,7 +84,7 @@ import tarfile
 deb = sys.argv[1]
 info = subprocess.check_output(["dpkg-deb", "-I", deb], text=True)
 listing = subprocess.check_output(["dpkg-deb", "-c", deb], text=True)
-for field in ("Architecture: arm64", "Depends: python3", "Package: grok-bots", "Version: 0.3.3-1"):
+for field in ("Architecture: arm64", "Depends: python3", "Package: grok-bots", "Version: 0.3.3-2"):
     if field not in info:
         raise SystemExit("control missing " + field)
 if "systemd" in listing:
@@ -129,6 +129,8 @@ if setup.mode & 0o111 == 0:
 setup_text = data.extractfile("./usr/share/grok-bots/setup-voice.sh").read().decode()
 if "vosk-model-small-en-us-0.15" not in setup_text or "alphacephei.com" not in setup_text:
     raise SystemExit("setup script is missing the model download")
+if "SwapFree" not in setup_text:
+    raise SystemExit("setup script ignores swap")
 bots_text = data.extractfile("./usr/share/APPLaunch/share/grok-bots/bots.json").read().decode()
 app_text = data.extractfile("./usr/share/APPLaunch/share/grok-bots/grok_bots.py").read().decode()
 if '"webhook": ""' not in bots_text:

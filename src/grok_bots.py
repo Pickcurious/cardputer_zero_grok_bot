@@ -120,8 +120,13 @@ VOICE_FAIL = "Voice failed"
 VOICE_UNAVAILABLE = "Mic not available"
 VOICE_FULL = "Input full"
 VOICE_MEMORY = "Not enough memory"
+VOICE_SLOW = "Low RAM, first load slow"
 MAX_VOICE_SEC = 15
-VOICE_MIN_FREE_KB = 160 * 1024
+# Under 32 MB of real RAM, or under 350 MB of RAM plus swap, voice is refused.
+# Under 300 MB of real RAM is a warning: swap can still hold the model.
+VOICE_RAM_FLOOR_KB = 32 * 1024
+VOICE_RAM_WARN_KB = 300 * 1024
+VOICE_MIN_TOTAL_KB = 350 * 1024
 _MISSING = object()
 VOICE_NOTES = (
     CHAT_HINT,
@@ -137,6 +142,7 @@ VOICE_NOTES = (
     VOICE_UNAVAILABLE,
     VOICE_FULL,
     VOICE_MEMORY,
+    VOICE_SLOW,
 )
 
 PREV_KEYS = {KEY_UP, KEY_F, KEY_LEFT, KEY_Z}
@@ -767,9 +773,10 @@ def capture_device(cards_path="/proc/asound/cards", pcm_path="/proc/asound/pcm")
     return alsa_plug(card_id)
 
 
-def mem_available_kb(text):
+def meminfo_kb(text, label):
+    prefix = label if str(label).endswith(":") else str(label) + ":"
     for line in str(text).splitlines():
-        if not line.startswith("MemAvailable:"):
+        if not line.startswith(prefix):
             continue
         parts = line.split()
         if len(parts) >= 2 and parts[1].isdigit():
@@ -777,17 +784,44 @@ def mem_available_kb(text):
     return None
 
 
+def mem_available_kb(text):
+    return meminfo_kb(text, "MemAvailable:")
+
+
+def _memory_text(text):
+    if text is not None:
+        return text
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def memory_budget(text=None):
+    """'refuse', 'slow', or 'ok'. Missing meminfo does not block voice."""
+    raw = _memory_text(text)
+    if raw is None:
+        return "ok"
+    avail = meminfo_kb(raw, "MemAvailable:")
+    if avail is None:
+        return "ok"
+    swap = meminfo_kb(raw, "SwapFree:")
+    if swap is None:
+        swap = 0
+    if avail < VOICE_RAM_FLOOR_KB or avail + swap < VOICE_MIN_TOTAL_KB:
+        return "refuse"
+    if avail < VOICE_RAM_WARN_KB:
+        return "slow"
+    return "ok"
+
+
 def memory_too_low(text=None):
-    if text is None:
-        try:
-            with open("/proc/meminfo", encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            return False
-    kb = mem_available_kb(text)
-    if kb is None:
-        return False
-    return kb < VOICE_MIN_FREE_KB
+    return memory_budget(text) == "refuse"
+
+
+def memory_slow(text=None):
+    return memory_budget(text) == "slow"
 
 
 def venv_site_packages(root=None):
@@ -1058,6 +1092,7 @@ def voice_press(state):
     cancel = threading.Event()
     state["voice_stop"] = stop
     state["voice_cancel"] = cancel
+    state["voice_slow"] = False if check is not None else memory_slow()
     state["voice_status"] = VOICE_RECORDING
     runner = state.get("voice_runner") or default_voice_runner
     thread = threading.Thread(
@@ -1538,7 +1573,12 @@ def drain_inbox(state):
                 state["voice_status"] = None
             else:
                 placed = apply_voice_text(chat, item[2])
-                state["voice_status"] = VOICE_FULL if placed == "full" else None
+                if placed == "full":
+                    state["voice_status"] = VOICE_FULL
+                elif state.get("voice_slow"):
+                    state["voice_status"] = VOICE_SLOW
+                else:
+                    state["voice_status"] = None
         elif item[0] == "voice_error":
             state["voice_status"] = item[1]
     return changed
@@ -2427,7 +2467,7 @@ def _status(url, data=None, method="GET"):
 def _assert_store():
     root = os.path.dirname(HERE)
     manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
-    assert manifest["version"] == "0.3.3-1"
+    assert manifest["version"] == "0.3.3-2"
     store = manifest["store"]
     assert len(store["summary"].strip()) <= 80
     assert store["license"] == "MIT"
@@ -2735,15 +2775,30 @@ def _test_voice(bots):
         assert is_vosk_model(found)
         assert resolve_model_dir(found) == found
 
-    plenty = "MemAvailable: 400000 kB\n"
-    tight = "MemAvailable: 1000 kB\n"
+    plenty = "MemAvailable: 400000 kB\nSwapFree: 0 kB\n"
+    tight = "MemAvailable: 1000 kB\nSwapFree: 8000000 kB\n"
+    # CardputerZero test: about 107 MB free and several GB of swap.
+    patrick = "MemAvailable: 109568 kB\nSwapFree: 4613734 kB\n"
     assert mem_available_kb(plenty) == 400000
+    assert meminfo_kb(patrick, "SwapFree:") == 4613734
+    assert memory_budget(plenty) == "ok"
     assert not memory_too_low(plenty)
+    assert not memory_slow(plenty)
+    assert memory_budget(tight) == "refuse"
     assert memory_too_low(tight)
+    assert memory_budget(patrick) == "slow"
+    assert not memory_too_low(patrick)
+    assert memory_slow(patrick)
+    assert memory_budget("MemAvailable: 100000 kB\n") == "refuse"
+    assert memory_budget("MemAvailable: 100000 kB\nSwapFree: 300000 kB\n") == "slow"
+    assert memory_budget("MemAvailable: 32768 kB\nSwapFree: 400000 kB\n") == "slow"
+    assert memory_budget("MemAvailable: 32767 kB\nSwapFree: 400000 kB\n") == "refuse"
+    assert memory_budget("nope\n") == "ok"
     assert explain_voice(device=None, model="/m", engine=object(), meminfo=plenty) == VOICE_NO_MIC
     assert explain_voice(device="default", model=None, engine=object(), meminfo=plenty) == VOICE_NO_MODEL
     assert explain_voice(device="default", model="/m", engine=None, meminfo=plenty) == VOICE_NO_ENGINE
     assert explain_voice(device="default", model="/m", engine=object(), meminfo=tight) == VOICE_MEMORY
+    assert explain_voice(device="default", model="/m", engine=object(), meminfo=patrick) is None
     assert explain_voice(device="default", model="/m", engine=object(), meminfo=plenty) is None
 
     blocked, _bot = _voice_chat(bots)

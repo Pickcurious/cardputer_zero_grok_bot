@@ -1,7 +1,7 @@
 {
   "app_name": "Grok Bots",
   "package_name": "grok-bots",
-  "version": "0.3.3-1",
+  "version": "0.3.3-2",
   "bin_name": "grok-bots",
   "description": "Chat with your Grok bots on CardputerZero",
   "store": {

@@ -7,9 +7,11 @@ MODEL_URL="https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
 MODEL_NAME="vosk-model-small-en-us-0.15"
 MODEL_ROOT="${HOME}/.config/grok-bots/vosk-model"
 VENV="${HOME}/.local/share/grok-bots/venv"
-# App refuses to load the model below 160 MB available. The model wants ~300 MB.
-MIN_RAM_KB=163840
+# Refuse only when real RAM is under 32 MB, or RAM plus swap is under 350 MB.
+# Under 300 MB of real RAM is a warning: the first model load will be slow.
+FLOOR_RAM_KB=32768
 WARN_RAM_KB=307200
+MIN_TOTAL_KB=358400
 # Zip is about 40 MB. Unpacked model plus the venv need headroom.
 MIN_DISK_KB=250000
 MIN_DISK_MODEL_PRESENT_KB=80000
@@ -31,6 +33,10 @@ fi
 
 mem_kb() {
   awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo
+}
+
+swap_kb() {
+  awk '/^SwapFree:/ { print $2; exit }' /proc/meminfo
 }
 
 disk_kb() {
@@ -57,19 +63,27 @@ if [ -z "$RAM_KB" ]; then
   say "MemAvailable is missing from /proc/meminfo."
   exit 1
 fi
+SWAP_KB=$(swap_kb || true)
+if [ -z "$SWAP_KB" ]; then
+  SWAP_KB=0
+fi
+TOTAL_KB=$((RAM_KB + SWAP_KB))
 DISK_KB=$(disk_kb "$HOME" || true)
 if [ -z "$DISK_KB" ]; then
   say "Cannot read free disk space for $HOME."
   exit 1
 fi
-say "Memory available: ${RAM_KB} kB. Disk free on home: ${DISK_KB} kB."
-if [ "$RAM_KB" -lt "$MIN_RAM_KB" ]; then
-  say "Not enough free memory. Have ${RAM_KB} kB, need at least ${MIN_RAM_KB} kB."
-  say "The small model wants about 300 MB while it runs. The app shows Not enough memory below 160 MB free."
+say "RAM available: ${RAM_KB} kB. Swap free: ${SWAP_KB} kB. Disk free on home: ${DISK_KB} kB."
+if [ "$RAM_KB" -lt "$FLOOR_RAM_KB" ]; then
+  say "Not enough real RAM. Have ${RAM_KB} kB free, need at least ${FLOOR_RAM_KB} kB even with swap."
+  exit 1
+fi
+if [ "$TOTAL_KB" -lt "$MIN_TOTAL_KB" ]; then
+  say "Not enough memory. RAM plus swap is ${TOTAL_KB} kB, need at least ${MIN_TOTAL_KB} kB."
   exit 1
 fi
 if [ "$RAM_KB" -lt "$WARN_RAM_KB" ]; then
-  say "Warning: under 300 MB free. The first Tab press may be slow or the app may be stopped by the kernel."
+  say "Warning: under 300 MB of real RAM is free. Swap will be used. The first load will be slow."
 fi
 if model_ready && venv_ready; then
   NEED_DISK=$MIN_DISK_MODEL_PRESENT_KB
