@@ -54,7 +54,7 @@ Maintainer: pickcurious <pickcurious@users.noreply.github.com>
 Depends: python3
 Installed-Size: ${SIZE}
 Description: Chat with your Grok bots on CardputerZero
- Posts a typed message to a Grok bot webhook and shows the reply.
+ Posts a typed or dictated message to a Grok bot webhook and shows the reply.
  The bot reaches this device over Tailscale on port 47615.
 EOF
 

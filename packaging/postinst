@@ -1,14 +1,18 @@
 #!/bin/sh
 set -e
 
-# The framebuffer is group video and the keypad is group input. Membership
-# applies on the next login.
+# The framebuffer is group video, the keypad is group input, and the
+# microphone is group audio. Membership applies on the next login.
+groups=video,input
+if getent group audio >/dev/null; then
+  groups="$groups,audio"
+fi
 if getent group video >/dev/null && getent group input >/dev/null; then
   for home in /home/*; do
     [ -d "$home" ] || continue
     user=$(basename "$home")
     if id "$user" >/dev/null 2>&1; then
-      usermod -aG video,input "$user" || true
+      usermod -aG "$groups" "$user" || true
     fi
   done
 fi

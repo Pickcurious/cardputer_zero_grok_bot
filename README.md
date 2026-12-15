@@ -29,7 +29,7 @@ systemctl --user restart APPLaunch
 
 From the directory that contains the file, `sudo apt install ./grok-bots_0.3.2-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
 
-The install adds each user under `/home` to the `video` and `input` groups. That applies on the next login. If the screen stays black or keys do nothing, reboot once, then open the app again.
+The install adds each user under `/home` to the `video`, `input`, and `audio` groups. That applies on the next login. If the screen stays black, keys do nothing, or Tab says `Mic not available`, reboot once, then open the app again.
 
 **Grok Bots** shows on HOME. Open it with OK.
 
@@ -99,7 +99,7 @@ The device sends `Authorization: Bearer` with the key from `~/.config/grok-bots/
 
 ## Keys
 
-On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen. Hold **ESC** to leave the app.
+On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. Hold **Tab** to talk. Release it and the words go into the input box; edit them, then send. The footer says so when the microphone, speech engine, or speech model is missing. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen and cancels a recording. Hold **ESC** to leave the app. Model setup is in [docs/voice-plan.md](docs/voice-plan.md).
 
 ## Build
 
