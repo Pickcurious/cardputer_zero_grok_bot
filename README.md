@@ -21,26 +21,30 @@ The package depends only on `python3`. Install Tailscale yourself. It draws on t
 `USER` is the username from the first-boot wizard.
 
 ```bash
-scp dist/grok-bots_0.3.3-2_arm64.deb USER@DEVICE:/tmp/
+scp dist/grok-bots_0.3.4-1_arm64.deb USER@DEVICE:/tmp/
 ssh USER@DEVICE
-sudo apt install /tmp/grok-bots_0.3.3-2_arm64.deb
+sudo apt install /tmp/grok-bots_0.3.4-1_arm64.deb
 systemctl --user restart APPLaunch
 ```
 
-From the directory that contains the file, `sudo apt install ./grok-bots_0.3.3-2_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
+From the directory that contains the file, `sudo apt install ./grok-bots_0.3.4-1_arm64.deb` also works. Phone-only install is in [FAQ.md](FAQ.md).
 
 ## Device test
 
-Copy `grok-bots_0.3.3-2_arm64.deb` onto the CardputerZero, then, in the directory that contains the file:
+Copy `grok-bots_0.3.4-1_arm64.deb` onto the CardputerZero, then, in the directory that contains the file:
 
 ```bash
-sudo dpkg -i grok-bots_0.3.3-2_arm64.deb
+sudo dpkg -i grok-bots_0.3.4-1_arm64.deb
 /usr/share/grok-bots/setup-voice.sh
 ```
 
 Hold **ESC** until Grok Bots quits if it is already open. Open it again from HOME, open a bot, and hold **Tab**. Release Tab. The words land in the input box. Edit them, then **OK / Enter** sends.
 
-About 107 MB of free RAM with several GB of swap is enough. The script warns that the first load will be slow and continues. It stops only when real RAM is under 32 MB, or RAM plus swap is under 350 MB.
+About 107 MB of free RAM with several GB of swap is enough. The script warns that the first load will be slow and continues. It stops only when real RAM is under 32 MB, or RAM plus swap is under 350 MB. The script also installs `espeak-ng` if it is missing.
+
+If the network is down, a sent prompt stays in the chat as `queued` and is stored in `~/.local/share/grok-bots/audit.sqlite`. The app sends queued prompts in order when the connection returns. The same file is the audit log (prompts, replies, send attempts, timestamps, bot id). It does not store the webhook URL or the bearer key. The queue and the log survive quitting the app.
+
+**Alt** or **Opt** reads the latest bot reply through the speaker. Any key stops it. The footer says `No espeak` if that program is not installed.
 
 The footer `No speech model` means the model directory is missing. The footer `No speech engine` means the venv at `~/.local/share/grok-bots/venv` cannot import vosk. Both mean: run `/usr/share/grok-bots/setup-voice.sh` again, then reopen the app. `Mic not available` after a fresh install usually means the `audio` group has not applied yet. Log out and back in, then open the app again.
 
@@ -114,7 +118,7 @@ The device sends `Authorization: Bearer` with the key from `~/.config/grok-bots/
 
 ## Keys
 
-On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. Hold **Tab** to talk. Release it and the words go into the input box; edit them, then send. The footer `No speech model` or `No speech engine` means `/usr/share/grok-bots/setup-voice.sh` has not finished. The footer says so when the microphone is missing too. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen and cancels a recording. Hold **ESC** to leave the app. Model setup is in [docs/voice-plan.md](docs/voice-plan.md).
+On the list, **F** / **X** and the arrow keys move the selection. **OK / Enter** opens that bot. In chat, type, **Backspace** deletes, **OK / Enter** sends, and **Fn+F / Fn+X** (the arrow keys) scroll. Hold **Tab** to talk. Release it and the words go into the input box; edit them, then send. The footer `No speech model` or `No speech engine` means `/usr/share/grok-bots/setup-voice.sh` has not finished. The footer says so when the microphone is missing too. **Alt** or **Opt** reads the latest bot reply aloud; any key stops it. **Ctrl+L** asks to clear that bot's conversation; **OK** confirms and **ESC** cancels. The header shows battery percent (a `+` while charging) and Wi-Fi bars when the device reports them. **Sym** is the symbol layer. A short **ESC** goes back one screen and cancels a recording. Hold **ESC** to leave the app. Model setup is in [docs/voice-plan.md](docs/voice-plan.md).
 
 ## Build
 
@@ -125,7 +129,7 @@ sudo apt install python3 dpkg-dev
 ./packaging/build-deb.sh
 ```
 
-The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.3-2_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
+The script runs the self-test, writes `screenshots/picker.png`, `screenshots/chat.png`, and `screenshots/waiting.png` at 320×170, and prints `dpkg-deb -I` / `dpkg-deb -c`. The package is `dist/grok-bots_0.3.4-1_arm64.deb`. It is pure Python with `Architecture: arm64`. GitHub Actions runs the same script (workflow **Build arm64 deb**).
 
 ## Uninstall
 

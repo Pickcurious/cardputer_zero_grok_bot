@@ -172,7 +172,7 @@ Do not add whisper.cpp, and do not add a cloud key, unless a later test on the d
 
 ### Install on the device
 
-The core deb does not contain the model. Version 0.3.3-2 ships `/usr/share/grok-bots/setup-voice.sh`. Run it as the device user, not root. It checks free memory and disk, creates `~/.local/share/grok-bots/venv`, installs the `vosk` package into that venv, and downloads `vosk-model-small-en-us-0.15` from alphacephei.com into `~/.config/grok-bots/vosk-model`. Debian's externally managed Python refuses a system-wide pip install, so the app launcher uses the venv interpreter when that file exists. The app also adds that venv's `site-packages` if it is started with system `python3`.
+The core deb does not contain the model. Version 0.3.4-1 ships `/usr/share/grok-bots/setup-voice.sh`. Run it as the device user, not root. It checks free memory and disk, creates `~/.local/share/grok-bots/venv`, installs the `vosk` package into that venv, and downloads `vosk-model-small-en-us-0.15` from alphacephei.com into `~/.config/grok-bots/vosk-model`. Debian's externally managed Python refuses a system-wide pip install, so the app launcher uses the venv interpreter when that file exists. The app also adds that venv's `site-packages` if it is started with system `python3`.
 
 `sudo` runs only when `unzip` or `python3-venv` is missing. Running the script again skips work that is already done.
 
@@ -187,7 +187,7 @@ https://alphacephei.com/vosk/install
 From the directory that contains the deb:
 
 ```bash
-sudo dpkg -i grok-bots_0.3.3-2_arm64.deb
+sudo dpkg -i grok-bots_0.3.4-1_arm64.deb
 /usr/share/grok-bots/setup-voice.sh
 ```
 
