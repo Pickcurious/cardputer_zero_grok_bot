@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import socket
+import sqlite3
 import subprocess
 import struct
 import sys
@@ -64,6 +65,8 @@ KEY_DOWN = 108
 KEY_PAGEDOWN = 109
 KEY_DELETE = 111
 KEY_TAB = 15
+KEY_LEFTALT = 56
+KEY_LEFTMETA = 125
 
 SHIFT_KEYS = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}
 CTRL_KEYS = {KEY_LEFTCTRL, KEY_RIGHTCTRL}
@@ -103,7 +106,12 @@ MAX_INPUT = 400
 MAX_TEXT = 4000
 MAX_MEMORY = 200
 MAX_DISK = 50
-CHAT_HINT = "OK send  Tab talk  Fn+F/X scroll  Ctrl+L  ESC"
+CHAT_HINT = "OK send  Tab talk  Alt say  Ctrl+L  ESC"
+SPEAK_KEYS = {KEY_LEFTALT, KEY_LEFTMETA}
+SPEAKING = "Speaking"
+NOTHING_TO_READ = "Nothing to read"
+NO_ESPEAK = "No espeak"
+QUEUED = "queued"
 CLEAR_HINT = "clear? OK confirm   ESC cancel"
 # BQ27220 gauge. APPLaunch reads these in cp0_lvgl_bq27220.cpp.
 POWER_SUPPLY_ROOT = "/sys/class/power_supply"
@@ -143,6 +151,10 @@ VOICE_NOTES = (
     VOICE_FULL,
     VOICE_MEMORY,
     VOICE_SLOW,
+    SPEAKING,
+    NOTHING_TO_READ,
+    NO_ESPEAK,
+    QUEUED,
 )
 
 PREV_KEYS = {KEY_UP, KEY_F, KEY_LEFT, KEY_Z}
@@ -577,6 +589,8 @@ def transcript_lines(chat):
             color, prefix = BOT_INK, "bot "
         for line in prefixed_lines(prefix, msg["text"], face, width):
             lines.append((color, line))
+        if msg.get("status") == "queued":
+            lines.append((AMBER, QUEUED))
     if chat["pending"]:
         lines.append((AMBER, WAITING))
     return lines
@@ -668,10 +682,12 @@ def nudge_scroll(chat, delta):
 
 def clear_chat(state, bot):
     chat = ensure_chat(state, bot)
+    bot_id = safe_id(bot)
     chat["messages"] = []
     chat["scroll"] = 0
     chat["confirm_clear"] = False
-    save_history(state, safe_id(bot), [])
+    save_history(state, bot_id, [])
+    drop_outbox(state, bot_id)
     return True
 
 
@@ -1159,6 +1175,66 @@ def _clear_voice_note(state):
     return False
 
 
+def speech_alive(state):
+    proc = state.get("speech_proc")
+    return proc is not None and proc.poll() is None
+
+
+def stop_speech(state):
+    proc = state.get("speech_proc")
+    if proc is None:
+        return False
+    alive = proc.poll() is None
+    if alive:
+        proc.terminate()
+        try:
+            proc.wait(timeout=0.4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    state["speech_proc"] = None
+    if state.get("voice_status") == SPEAKING:
+        state["voice_status"] = None
+    return alive
+
+
+def latest_bot_text(chat):
+    for msg in reversed(chat.get("messages") or []):
+        if msg.get("role") == "bot" and msg.get("text"):
+            return msg["text"]
+    return None
+
+
+def speak_latest(state, bot):
+    if speech_alive(state):
+        stop_speech(state)
+        return True
+    text = latest_bot_text(ensure_chat(state, bot))
+    if not text:
+        state["voice_status"] = NOTHING_TO_READ
+        return True
+    argv = state.get("speak_argv") or ["espeak-ng", "-s", "140"]
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError):
+        state["voice_status"] = NO_ESPEAK
+        return True
+    try:
+        proc.stdin.write(text[:MAX_TEXT].encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        stop_speech(state)
+        state["voice_status"] = NO_ESPEAK
+        return True
+    state["speech_proc"] = proc
+    state["voice_status"] = SPEAKING
+    return True
+
+
 def on_chat_key(state, code, shift, repeat, ctrl=False):
     bot = state["bots"][state["index"]]
     if chat_notice(state, bot):
@@ -1167,6 +1243,10 @@ def on_chat_key(state, code, shift, repeat, ctrl=False):
         return False
     cleared = _clear_voice_note(state)
     chat = ensure_chat(state, bot)
+    if code in SPEAK_KEYS and not chat.get("confirm_clear"):
+        if repeat:
+            return False
+        return speak_latest(state, bot) or cleared
     if chat.get("confirm_clear"):
         if repeat:
             return False
@@ -1386,13 +1466,14 @@ def ensure_chat(state, bot):
     chat = state["chats"].get(bot_id)
     if chat is None:
         chat = {
-            "conversation_id": str(uuid.uuid4()),
+            "conversation_id": stored_conversation(state, bot_id) or str(uuid.uuid4()),
             "messages": load_history(state, bot_id),
             "pending": [],
             "input": "",
             "scroll": 0,
         }
         state["chats"][bot_id] = chat
+        remember_conversation(state, bot_id, chat["conversation_id"])
     return chat
 
 
@@ -1428,6 +1509,8 @@ def load_history(state, bot_id):
             msg["id"] = item["id"]
         if isinstance(item.get("in_reply_to"), str):
             msg["in_reply_to"] = item["in_reply_to"]
+        if item.get("status") == "queued":
+            msg["status"] = "queued"
         out.append(msg)
     return out
 
@@ -1466,14 +1549,201 @@ def post_json(url, payload, key, timeout=20):
         return exc.code
 
 
-def finish_send(state, bot_id, message_id, webhook, key, payload):
+def _stamp():
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def audit_file(state):
+    if state.get("audit_path"):
+        return state["audit_path"]
+    env = os.environ.get("GROK_BOTS_AUDIT")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "grok-bots", "audit.sqlite")
+
+
+def _audit_lock(state):
+    lock = state.get("audit_lock")
+    if lock is None:
+        lock = threading.Lock()
+        state["audit_lock"] = lock
+    return lock
+
+
+def _audit_db(state):
+    db = state.get("audit_db")
+    if db is not None:
+        return db
+    path = audit_file(state)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = sqlite3.connect(path, timeout=5, check_same_thread=False)
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS outbox ("
+        "id INTEGER PRIMARY KEY, message_id TEXT UNIQUE, bot_id TEXT, "
+        "conversation_id TEXT, text TEXT, reply_url TEXT, created TEXT, status TEXT)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS audit ("
+        "id INTEGER PRIMARY KEY, ts TEXT, bot_id TEXT, message_id TEXT, "
+        "kind TEXT, status TEXT, text TEXT)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS bot (bot_id TEXT PRIMARY KEY, conversation_id TEXT)"
+    )
+    db.commit()
+    state["audit_db"] = db
+    return db
+
+
+def _audit_write(state, bot_id, message_id, kind, status, text):
     try:
-        status = post_json(webhook, payload, key)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        state["inbox"].put(("error", bot_id, message_id, "send failed: no network"))
+        db = _audit_db(state)
+        db.execute(
+            "INSERT INTO audit (ts, bot_id, message_id, kind, status, text) VALUES (?,?,?,?,?,?)",
+            (_stamp(), bot_id, message_id, kind, status, (text or "")[:MAX_TEXT]),
+        )
+        db.commit()
+    except (OSError, sqlite3.Error):
         return
-    if status < 200 or status >= 300:
-        state["inbox"].put(("error", bot_id, message_id, "send failed: HTTP {}".format(status)))
+
+
+def remember_conversation(state, bot_id, conversation_id):
+    try:
+        db = _audit_db(state)
+        db.execute(
+            "INSERT INTO bot (bot_id, conversation_id) VALUES (?, ?) "
+            "ON CONFLICT(bot_id) DO UPDATE SET conversation_id=excluded.conversation_id",
+            (bot_id, conversation_id),
+        )
+        db.commit()
+    except (OSError, sqlite3.Error):
+        return
+
+
+def stored_conversation(state, bot_id):
+    try:
+        row = _audit_db(state).execute(
+            "SELECT conversation_id FROM bot WHERE bot_id=?", (bot_id,)
+        ).fetchone()
+    except (OSError, sqlite3.Error):
+        return None
+    if not row:
+        return None
+    return row[0]
+
+
+def enqueue_outbox(state, bot_id, conversation_id, message_id, text, reply_url):
+    db = _audit_db(state)
+    db.execute(
+        "INSERT OR REPLACE INTO outbox "
+        "(message_id, bot_id, conversation_id, text, reply_url, created, status) "
+        "VALUES (?,?,?,?,?,?, 'queued')",
+        (message_id, bot_id, conversation_id, text, reply_url, _stamp()),
+    )
+    db.commit()
+    _audit_write(state, bot_id, message_id, "prompt", "queued", text)
+
+
+def drop_outbox(state, bot_id):
+    try:
+        db = _audit_db(state)
+        db.execute("DELETE FROM outbox WHERE bot_id=? AND status='queued'", (bot_id,))
+        db.commit()
+    except (OSError, sqlite3.Error):
+        return
+
+
+def _queued_rows(state):
+    return _audit_db(state).execute(
+        "SELECT message_id, bot_id, conversation_id, text, reply_url "
+        "FROM outbox WHERE status='queued' ORDER BY id"
+    ).fetchall()
+
+
+def _finish_row(state, message_id, status):
+    _audit_db(state).execute(
+        "UPDATE outbox SET status=? WHERE message_id=?", (status, message_id)
+    )
+    _audit_db(state).commit()
+
+
+def _post(state, url, payload, key):
+    fn = state.get("post")
+    if fn is not None:
+        return fn(url, payload, key)
+    return post_json(url, payload, key)
+
+
+def mark_message_sent(state, bot_id, message_id):
+    chat = state["chats"].get(bot_id)
+    if chat is None:
+        messages = load_history(state, bot_id)
+        changed = False
+        for msg in messages:
+            if msg.get("id") == message_id and msg.get("status") == "queued":
+                msg.pop("status", None)
+                changed = True
+        if changed:
+            save_history(state, bot_id, messages)
+        return
+    for msg in chat["messages"]:
+        if msg.get("id") == message_id:
+            msg.pop("status", None)
+    if message_id not in chat["pending"]:
+        chat["pending"].append(message_id)
+    save_history(state, bot_id, chat["messages"])
+
+
+def flush_outbox(state):
+    lock = _audit_lock(state)
+    with lock:
+        try:
+            rows = _queued_rows(state)
+        except (OSError, sqlite3.Error):
+            return
+        bots = {safe_id(bot): bot for bot in state.get("bots") or []}
+        for message_id, bot_id, conversation_id, text, reply_url in rows:
+            bot = bots.get(bot_id)
+            webhook = (bot.get("webhook") or "").strip() if bot else ""
+            key = read_key(bot_id, state.get("keys_dir"))
+            if not webhook or not key or not reply_url:
+                return
+            payload = {
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "text": text,
+                "reply_url": reply_url,
+            }
+            try:
+                status = _post(state, webhook, payload, key)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                _audit_write(state, bot_id, message_id, "send", "offline", text)
+                return
+            if status < 200 or status >= 300:
+                _finish_row(state, message_id, "failed")
+                _audit_write(state, bot_id, message_id, "send", "http {}".format(status), text)
+                state["inbox"].put((
+                    "error", bot_id, message_id, "send failed: HTTP {}".format(status)
+                ))
+                continue
+            _finish_row(state, message_id, "sent")
+            _audit_write(state, bot_id, message_id, "send", "sent", text)
+            state["inbox"].put(("sent", bot_id, message_id))
+
+
+def kick_flush(state):
+    if state.get("flushing"):
+        return
+    state["flushing"] = True
+
+    def run():
+        try:
+            flush_outbox(state)
+        finally:
+            state["flushing"] = False
+
+    threading.Thread(target=run, name="grok-flush", daemon=True).start()
 
 
 def send_chat(state, bot, sync=False):
@@ -1499,24 +1769,24 @@ def send_chat(state, bot, sync=False):
         save_history(state, bot_id, chat["messages"])
         return True
     message_id = str(uuid.uuid4())
-    chat["messages"].append({"role": "me", "text": text, "id": message_id})
-    chat["pending"].append(message_id)
+    chat["messages"].append({"role": "me", "text": text, "id": message_id, "status": "queued"})
     trim_messages(chat)
     chat["input"] = ""
     chat["scroll"] = 0
     save_history(state, bot_id, chat["messages"])
-    payload = {
-        "conversation_id": chat["conversation_id"],
-        "message_id": message_id,
-        "text": text,
-        "reply_url": state["reply_url"],
-    }
-    args = (state, bot_id, message_id, webhook, key, payload)
+    remember_conversation(state, bot_id, chat["conversation_id"])
+    try:
+        enqueue_outbox(state, bot_id, chat["conversation_id"], message_id, text, state["reply_url"])
+    except (OSError, sqlite3.Error):
+        chat["messages"][-1].pop("status", None)
+        chat["pending"].append(message_id)
+        save_history(state, bot_id, chat["messages"])
+        return True
     if sync:
-        finish_send(*args)
+        flush_outbox(state)
         drain_inbox(state)
     else:
-        threading.Thread(target=finish_send, args=args, daemon=True).start()
+        kick_flush(state)
     return True
 
 
@@ -1541,6 +1811,7 @@ def apply_reply(state, conversation_id, in_reply_to, text):
         trim_messages(chat)
         chat["scroll"] = 0
         save_history(state, bot_id, chat["messages"])
+        _audit_write(state, bot_id, in_reply_to or "", "reply", "received", text)
         return
 
 
@@ -1548,6 +1819,9 @@ def apply_error(state, bot_id, message_id, text):
     chat = state["chats"].get(bot_id)
     if not chat:
         return
+    for msg in chat["messages"]:
+        if msg.get("id") == message_id:
+            msg.pop("status", None)
     chat["messages"].append({"role": "error", "text": text})
     chat["pending"] = [mid for mid in chat["pending"] if mid != message_id]
     trim_messages(chat)
@@ -1567,6 +1841,8 @@ def drain_inbox(state):
             apply_reply(state, item[1], item[2], item[3])
         elif item[0] == "error":
             apply_error(state, item[1], item[2], item[3])
+        elif item[0] == "sent":
+            mark_message_sent(state, item[1], item[2])
         elif item[0] == "voice":
             chat = state["chats"].get(item[1])
             if chat is None:
@@ -2338,6 +2614,12 @@ def run_device(state):
             now = time.monotonic()
             idle.poll(now)
             changed = poll_status(state, now)
+            if state.get("voice_status") == SPEAKING and not speech_alive(state):
+                state["voice_status"] = None
+                changed = True
+            if now - state.get("flush_at", 0) >= 5:
+                state["flush_at"] = now
+                kick_flush(state)
             if drain_inbox(state):
                 idle.wake(now)
                 changed = True
@@ -2372,6 +2654,10 @@ def run_device(state):
                         elif value == 2 and esc_down is not None and when - esc_down >= ESC_HOLD_SEC:
                             state["quit"] = True
                         continue
+                    if value == 1 and speech_alive(state):
+                        stop_speech(state)
+                        changed = True
+                        continue
                     if code == KEY_TAB:
                         changed = on_voice_event(state, value) or changed
                         continue
@@ -2381,6 +2667,7 @@ def run_device(state):
                 present(info, render(state))
         return 0
     finally:
+        stop_speech(state)
         shutdown_voice(state)
         job = state.get("voice_job")
         if job is not None:
@@ -2467,7 +2754,7 @@ def _status(url, data=None, method="GET"):
 def _assert_store():
     root = os.path.dirname(HERE)
     manifest = json.load(open(os.path.join(root, "app-builder.json"), encoding="utf-8"))
-    assert manifest["version"] == "0.3.3-2"
+    assert manifest["version"] == "0.3.4-1"
     store = manifest["store"]
     assert len(store["summary"].strip()) <= 80
     assert store["license"] == "MIT"
@@ -2545,7 +2832,7 @@ def self_test():
         "json", "os", "struct", "sys", "zlib", "font", "fcntl", "mmap",
         "select", "signal", "time", "ast", "tempfile", "queue", "threading",
         "uuid", "urllib", "http", "ipaddress", "socket", "subprocess", "io",
-        "importlib", "wave",
+        "importlib", "wave", "sqlite3",
     }
     extra = set(modules) - allowed
     assert not extra, extra
@@ -2601,6 +2888,7 @@ def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["GROK_BOTS_KEYS"] = os.path.join(tmp, "keys")
         os.environ["GROK_BOTS_HISTORY"] = os.path.join(tmp, "history")
+        os.environ["GROK_BOTS_AUDIT"] = os.path.join(tmp, "audit.sqlite")
         _test_ui_and_network(bots, tmp)
 
     print("self-test ok")
@@ -2713,6 +3001,8 @@ def _test_ui_and_network(bots, tmp):
     _test_webhook(tmp)
     _test_idle(tmp)
     _test_status_and_clear(tmp)
+    _test_outbox(tmp)
+    _test_speak(tmp)
 
 
 def _voice_chat(bots):
@@ -3139,6 +3429,7 @@ def _test_webhook(tmp):
         state = new_state([bot])
         state["keys_dir"] = keys
         state["history_dir"] = os.path.join(tmp, "send-history")
+        state["audit_path"] = os.path.join(tmp, "send-audit.sqlite")
         reply = "http://device.example.ts.net:47615/reply"
         state["reply_url"] = reply
         state["screen"] = "chat"
@@ -3185,7 +3476,10 @@ def _test_webhook(tmp):
         bot["webhook"] = "http://127.0.0.1:{}/hook".format(closed_port)
         _type(state, "offline")
         assert on_key(state, KEY_ENTER)
-        assert chat["messages"][-1]["text"] == "send failed: no network"
+        offline = chat["messages"][-1]
+        assert offline["text"] == "offline"
+        assert offline["status"] == "queued"
+        assert QUEUED in [line for _color, line in transcript_lines(chat)]
 
         bot["webhook"] = ""
         before = len(chat["messages"])
@@ -3440,6 +3734,114 @@ def _test_idle(tmp):
             80,
         )
     )
+
+
+def _test_outbox(tmp):
+    secret = "audit-secret"
+    keys = os.path.join(tmp, "q-keys")
+    os.makedirs(keys)
+    with open(os.path.join(keys, "chief-of-staff"), "w", encoding="utf-8") as fh:
+        fh.write(secret + "\n")
+    webhook = "http://hook.example/secret-path"
+    bot = {"id": "chief-of-staff", "name": "Chief of staff", "webhook": webhook}
+    audit = os.path.join(tmp, "queue-audit.sqlite")
+    history = os.path.join(tmp, "q-history")
+    reply = "http://device.example.ts.net:47615/reply"
+
+    def offline(_url, _payload, _key):
+        raise urllib.error.URLError("down")
+
+    state = new_state([bot])
+    state["keys_dir"] = keys
+    state["history_dir"] = history
+    state["audit_path"] = audit
+    state["reply_url"] = reply
+    state["screen"] = "chat"
+    state["sync_send"] = True
+    state["assume_key"] = True
+    state["post"] = offline
+    _type(state, "one")
+    assert on_key(state, KEY_ENTER)
+    _type(state, "two")
+    assert on_key(state, KEY_ENTER)
+    chat = state["chats"]["chief-of-staff"]
+    assert [m["text"] for m in chat["messages"] if m.get("status") == "queued"] == ["one", "two"]
+    assert chat["pending"] == []
+    assert QUEUED in [line for _color, line in transcript_lines(chat)]
+    conv = chat["conversation_id"]
+    state["audit_db"].close()
+    state["audit_db"] = None
+    rows = sqlite3.connect(audit).execute(
+        "SELECT text FROM outbox WHERE status='queued' ORDER BY id"
+    ).fetchall()
+    assert [row[0] for row in rows] == ["one", "two"]
+    blob = open(audit, "rb").read()
+    assert b"secret-path" not in blob
+    assert secret.encode() not in blob
+    assert b"Bearer" not in blob
+
+    sent = []
+
+    def online(_url, payload, key):
+        assert key == secret
+        assert payload["conversation_id"] == conv
+        sent.append(payload["text"])
+        return 204
+
+    state2 = new_state([bot])
+    state2["keys_dir"] = keys
+    state2["history_dir"] = history
+    state2["audit_path"] = audit
+    state2["reply_url"] = reply
+    state2["post"] = online
+    chat2 = ensure_chat(state2, bot)
+    assert chat2["conversation_id"] == conv
+    loaded = [m["text"] for m in chat2["messages"] if m.get("status") == "queued"]
+    assert loaded == ["one", "two"]
+    flush_outbox(state2)
+    drain_inbox(state2)
+    assert sent == ["one", "two"]
+    assert [m.get("status") for m in chat2["messages"]] == [None, None]
+    assert chat2["pending"] == [m["id"] for m in chat2["messages"]]
+    left = sqlite3.connect(audit).execute(
+        "SELECT COUNT(*) FROM outbox WHERE status='queued'"
+    ).fetchone()[0]
+    assert left == 0
+    kinds = sqlite3.connect(audit).execute(
+        "SELECT kind, status FROM audit ORDER BY id"
+    ).fetchall()
+    assert ("prompt", "queued") in kinds
+    assert ("send", "offline") in kinds
+    assert ("send", "sent") in kinds
+    state2["audit_db"].close()
+
+
+def _test_speak(tmp):
+    bot = {"id": "chief-of-staff", "name": "Chief of staff", "webhook": "https://example.invalid/hook"}
+    state = new_state([bot])
+    state["screen"] = "chat"
+    state["assume_key"] = True
+    state["reply_url"] = "http://device.example.ts.net:47615/reply"
+    state["history_dir"] = None
+    state["audit_path"] = os.path.join(tmp, "speak-audit.sqlite")
+    assert on_key(state, KEY_LEFTALT)
+    assert state["voice_status"] == NOTHING_TO_READ
+    chat = state["chats"]["chief-of-staff"]
+    chat["messages"] = [{"role": "me", "text": "hi"}, {"role": "bot", "text": "hello there"}]
+    state["speak_argv"] = ["sleep", "30"]
+    assert on_key(state, KEY_LEFTMETA)
+    assert state["voice_status"] == SPEAKING
+    assert speech_alive(state)
+    proc = state["speech_proc"]
+    assert stop_speech(state)
+    assert not speech_alive(state)
+    proc.wait(timeout=1)
+    assert on_key(state, KEY_LEFTALT)
+    assert speech_alive(state)
+    assert stop_speech(state)
+    state["speak_argv"] = ["missing-espeak-binary"]
+    assert speak_latest(state, bot)
+    assert state["voice_status"] == NO_ESPEAK
 
 
 def _test_status_and_clear(tmp):

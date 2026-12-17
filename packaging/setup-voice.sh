@@ -100,6 +100,9 @@ need_pkgs=""
 if ! command -v unzip >/dev/null 2>&1; then
   need_pkgs="$need_pkgs unzip"
 fi
+if ! command -v espeak-ng >/dev/null 2>&1; then
+  need_pkgs="$need_pkgs espeak-ng"
+fi
 if ! python3 -c 'import ensurepip' >/dev/null 2>&1; then
   need_pkgs="$need_pkgs python3-venv"
 fi
@@ -179,3 +182,4 @@ say "Python: $VENV/bin/python3"
 say "Quit Grok Bots if it is open (hold ESC), open it again, and hold Tab."
 say "The footer No speech model means this model directory is missing."
 say "The footer No speech engine means this venv does not import vosk."
+say "Alt or Opt reads the latest bot reply aloud (espeak-ng, ES8389 speaker)."

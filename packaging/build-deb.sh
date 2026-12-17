@@ -84,7 +84,7 @@ import tarfile
 deb = sys.argv[1]
 info = subprocess.check_output(["dpkg-deb", "-I", deb], text=True)
 listing = subprocess.check_output(["dpkg-deb", "-c", deb], text=True)
-for field in ("Architecture: arm64", "Depends: python3", "Package: grok-bots", "Version: 0.3.3-2"):
+for field in ("Architecture: arm64", "Depends: python3", "Package: grok-bots", "Version: 0.3.4-1"):
     if field not in info:
         raise SystemExit("control missing " + field)
 if "systemd" in listing:
